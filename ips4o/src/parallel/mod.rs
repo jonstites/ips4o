@@ -11,7 +11,7 @@
 //!    area, full blocks moved to the front over the gaps that stripes left
 //!    (see [`compact_areas`]).
 //! 4. **Block permutation**, `t` tasks sharing atomic bucket pointers
-//!    ([`permute`]).
+//!    (`inplace::permute`).
 //! 5. **Cleanup**, parallel over buckets ([`cleanup`]).
 //! 6. **Splitter reinsertion**, sequentially.
 //!
@@ -32,7 +32,6 @@
 //! put the splitters back. Phases 3-6 abort on unwind.
 
 mod cleanup;
-mod permute;
 
 use std::cmp::Ordering;
 use std::mem::{self, ManuallyDrop};
@@ -45,6 +44,7 @@ use rayon::prelude::*;
 use crate::classifier::{Classifier, select_splitters};
 use crate::config::{Config, base_case_size, block_size};
 use crate::inplace::cleanup::reinsert_splitters;
+use crate::inplace::permute::{BlockPermutation, SharedPointers};
 use crate::inplace::{self, Partition, Scratch, SplitterGuard, local};
 use crate::util::{AbortOnUnwind, Rng};
 
@@ -211,10 +211,6 @@ where
     // Block-aligned stripes; the last one takes the remainder.
     let stripe_len = len.div_ceil(stripes).div_ceil(bs) * bs;
     let stripes = len.div_ceil(stripe_len);
-    assert!(
-        len / bs < u32::MAX as usize,
-        "too many blocks for 32-bit bucket pointers"
-    );
 
     // Phase 2: classify the stripes in parallel.
     let mut scratches: Vec<Scratch<T>> = (0..stripes).map(|_| pool.take()).collect();
@@ -292,22 +288,33 @@ where
     // SAFETY: the state `local::classify` leaves in each stripe.
     let filled = unsafe { compact_areas(data.get(), len, bs, &bucket_starts, &mut ids, full) };
 
-    // Phase 4: block permutation.
-    let mut overflow = inplace::uninit_vec::<T>(bs);
+    // Phase 4: block permutation, one task per stripe.
+    let mut overflow_block = inplace::uninit_vec::<T>(bs);
+    let overflow = SendPtr(overflow_block.as_mut_ptr().cast::<T>());
     // SAFETY: areas hold their full blocks at the front (`filled`), ids
-    // describe them, and the rest of each area is empty.
-    let placed = unsafe {
-        permute::permute_blocks(
-            data,
+    // describe them, and the rest of each area is empty. Each bucket's
+    // blocks fit in its area (see `local::classify`).
+    let permutation = unsafe {
+        BlockPermutation::<_, SharedPointers>::new(
+            data.get(),
             len,
             bs,
             &bucket_starts,
             &filled,
             &ids,
-            SendPtr(overflow.as_mut_ptr().cast()),
-            stripes,
+            overflow.get(),
         )
     };
+    rayon::scope(|s| {
+        for task in 0..stripes {
+            let permutation = &permutation;
+            s.spawn(move |_| {
+                let mut swap = inplace::uninit_vec::<T>(2 * bs);
+                permutation.run(task * num_buckets / stripes, &mut swap);
+            });
+        }
+    });
+    let placed = permutation.finish();
 
     // Phase 5: cleanup.
     let buffers: Vec<SendPtr<T>> = scratches
@@ -315,18 +322,8 @@ where
         .map(|s| SendPtr(s.buffers_ptr()))
         .collect();
     let fills: Vec<&[usize]> = scratches.iter().map(|s| &s.buffer_fill[..]).collect();
-    // SAFETY: the state `permute_blocks` returns, with every stripe's buffers.
-    unsafe {
-        cleanup::cleanup(
-            data,
-            bs,
-            &bucket_starts,
-            &placed,
-            SendPtr(overflow.as_mut_ptr().cast()),
-            &buffers,
-            &fills,
-        )
-    };
+    // SAFETY: the state block permutation leaves, with every stripe's buffers.
+    unsafe { cleanup::cleanup(data, &placed, overflow, &buffers, &fills) };
 
     // Phase 6: splitters back between the buckets.
     let classifier = splitters.into_inner();

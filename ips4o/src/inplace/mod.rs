@@ -33,13 +33,15 @@
 
 pub(crate) mod cleanup;
 pub(crate) mod local;
-mod permute;
+pub(crate) mod permute;
 mod scratch;
 
 use std::cmp::Ordering;
 use std::mem::{self, ManuallyDrop};
 use std::ops::Range;
 use std::ptr;
+
+use permute::{BlockPermutation, LocalPointers};
 
 use crate::classifier::{BucketLayout, Classifier, select_splitters};
 use crate::config::{Config, base_case_size, block_size};
@@ -222,12 +224,36 @@ where
     }
     assert_eq!(bucket_starts[layout.num_buckets()], len);
 
-    // SAFETY: `data`, `len`, `written` and `scratch` are in the state
-    // `local::classify` documents, and `bucket_starts` are its bucket sizes'
-    // prefix sums.
-    let placed = unsafe { permute::permute_blocks(data, len, written, &bucket_starts, scratch) };
-    // SAFETY: the state `permute_blocks` documents.
-    unsafe { cleanup::cleanup(data, &bucket_starts, &placed, scratch) };
+    // Full blocks fill `data[..written]`, so each area holds its full blocks
+    // at the front.
+    let bs = scratch.block_size;
+    let filled: Vec<usize> = (0..layout.num_buckets())
+        .map(|b| {
+            (written / bs).clamp(
+                bucket_starts[b].div_ceil(bs),
+                bucket_starts[b + 1].div_ceil(bs),
+            )
+        })
+        .collect();
+    let overflow = scratch.overflow_ptr();
+    // SAFETY: `local::classify` left full blocks in `data[..written]`, with
+    // ids in `scratch.block_ids`, and the rest of `data[..len]` empty. Each
+    // bucket's blocks fit in its area (see `local::classify`).
+    let permutation = unsafe {
+        BlockPermutation::<_, LocalPointers>::new(
+            data,
+            len,
+            bs,
+            &bucket_starts,
+            &filled,
+            &scratch.block_ids,
+            overflow,
+        )
+    };
+    permutation.run(0, &mut scratch.swap);
+    let placed = permutation.finish();
+    // SAFETY: the state block permutation leaves, with `scratch`'s buffers.
+    unsafe { cleanup::cleanup(data, &placed, scratch) };
     let classifier = splitters.into_inner();
     // SAFETY: `data` is fully partitioned and `v[..m]` is the hole left by
     // the splitters.
