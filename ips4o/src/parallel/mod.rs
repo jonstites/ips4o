@@ -148,31 +148,18 @@ where
     }
 
     let mut rng = Rng::new(seed);
-    let Partition {
-        layout,
-        bucket_starts,
-    } = partition::<T, F, C>(v, compare, &mut rng, stripes, pool);
+    let part = partition::<T, F, C>(v, compare, &mut rng, stripes, pool);
 
-    // Cut `v` into the buckets that still need sorting. Splitters sit
-    // between buckets, so bucket `b` is shifted right by the number of
-    // splitters before it.
+    // Cut `v` into the disjoint buckets that still need sorting.
     let mut buckets = Vec::new();
     let mut rest = v;
     let mut consumed = 0;
-    let mut shift = 0;
-    for b in 0..layout.num_buckets() {
-        let start = bucket_starts[b] + shift;
-        let end = bucket_starts[b + 1] + shift;
-        let (_, tail) = mem::take(&mut rest).split_at_mut(start - consumed);
-        let (bucket, tail) = tail.split_at_mut(end - start);
+    for range in part.buckets_to_sort() {
+        let (_, tail) = mem::take(&mut rest).split_at_mut(range.start - consumed);
+        let (bucket, tail) = tail.split_at_mut(range.len());
         rest = tail;
-        consumed = end;
-        if !layout.is_equality_bucket(b) && bucket.len() > 1 {
-            buckets.push((bucket, rng.next_u64()));
-        }
-        if layout.splitter_after(b).is_some() {
-            shift += 1;
-        }
+        consumed = range.end;
+        buckets.push((bucket, rng.next_u64()));
     }
 
     buckets.into_par_iter().for_each(|(bucket, seed)| {
