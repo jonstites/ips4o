@@ -236,7 +236,6 @@ where
     let sample_len = step * m;
 
     select_sample(v, sample_len, rng);
-    // TODO: once the in-place sort exists, sort large samples with it.
     base_case_sort(&mut v[..sample_len], compare);
 
     // Compact splitters `s_r = sample[r * step - 1]` to the front, keeping
