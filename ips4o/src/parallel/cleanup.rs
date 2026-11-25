@@ -14,9 +14,7 @@
 
 use std::ptr;
 
-use rayon::prelude::*;
-
-use super::SendPtr;
+use super::{SendPtr, tasks};
 use crate::inplace::permute::Placed;
 use crate::inplace::uninit_vec;
 
@@ -38,7 +36,7 @@ pub(super) unsafe fn cleanup<T: Send>(
 
     // Pass 1: spills out of the way.
     let mut spills = uninit_vec::<T>(num_buckets * bs);
-    spills.par_chunks_mut(bs).enumerate().for_each(|(b, slot)| {
+    tasks::for_each(spills.chunks_mut(bs).enumerate().collect(), |(b, slot)| {
         let spill = placed.spill(b);
         // Only touch `data` if there is a spill: for the last buckets, it
         // can start past the end of `data`, and even computing a pointer
@@ -59,7 +57,7 @@ pub(super) unsafe fn cleanup<T: Send>(
 
     // Pass 2: fill every bucket's holes.
     let spills = SendPtr(spills.as_mut_ptr().cast::<T>());
-    (0..num_buckets).into_par_iter().for_each(|b| {
+    tasks::for_each((0..num_buckets).collect(), |b| {
         // SAFETY: every head is empty after pass 1. The spill slot, the
         // overflow block and the stripes' buffers hold this bucket's
         // remaining elements; different buckets use disjoint holes and

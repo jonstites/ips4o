@@ -4,7 +4,6 @@
 
 use std::cmp::Ordering;
 use std::mem;
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
@@ -86,18 +85,28 @@ impl Sorter for Parallel {
         F: Fn(&T, &T) -> Ordering + Sync,
         C: Config,
     {
-        pool().install(|| parallel::sort::<T, F, C>(v, compare, seed));
+        on_four_threads(|| parallel::sort::<T, F, C>(v, compare, seed));
     }
 }
 
-fn pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap()
-    })
+/// Runs `op` with 4 threads available to the parallel sort. Under Miri, the
+/// parallel sort uses scoped threads instead of rayon, always 4 of them.
+fn on_four_threads<R: Send>(op: impl FnOnce() -> R + Send) -> R {
+    #[cfg(not(miri))]
+    {
+        use std::sync::OnceLock;
+
+        static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+        let pool = POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap()
+        });
+        pool.install(op)
+    }
+    #[cfg(miri)]
+    op()
 }
 
 fn by_key(a: &Tracked, b: &Tracked) -> Ordering {
@@ -300,7 +309,7 @@ fn inplace_partition_matches_reference<C: Config>() {
 fn parallel_partition_matches_reference<C: Config>() {
     for stripes in 2..=5 {
         same_partition_as_reference::<Parallel, C>(|v, rng| {
-            pool().install(|| {
+            on_four_threads(|| {
                 let scratch = parallel::ScratchPool::new(block_size::<u64, C>());
                 parallel::partition::<_, _, C>(v, &u64::cmp, rng, stripes, &scratch)
             })
