@@ -73,8 +73,8 @@ where
             // SAFETY: the `BATCH` elements from `read` on have not moved.
             let xs: [&T; BATCH] = std::array::from_fn(|i| unsafe { &*data.add(state.read + i) });
             for bucket in classifier.classify_batch(xs, &mut is_less) {
-                // SAFETY: `bucket` comes from the classifier, and the
-                // element at `read` is the next one of the batch.
+                // SAFETY: the element at `read` is the next one of the
+                // batch, not yet moved.
                 unsafe { state.place(bucket, block_ids) };
             }
         } else {
@@ -118,19 +118,22 @@ impl<T> Guard<'_, T> {
     /// Moves the element at `read` into `bucket`'s buffer, first writing the
     /// buffer back to `data` as a block if it is full.
     ///
-    /// Cannot panic once an element has moved: both indexing operations come
-    /// before the first copy.
+    /// Panics if `bucket` is out of range. Cannot panic once an element has
+    /// moved: all indexing comes before the first copy.
     ///
     /// # Safety
     ///
-    /// `bucket < self.fill.len()`, `read < len`, and the element at `read`
-    /// has not moved.
+    /// `read < len`, and the element at `read` has not moved.
     #[inline(always)]
     unsafe fn place(&mut self, bucket: usize, block_ids: &mut [u16]) {
         let block_size = self.block_size;
-        // SAFETY: `bucket < num_buckets`, so this is inside the buffers.
+        // Checked first: a bad `bucket` panics here, before the pointer
+        // arithmetic below could leave the buffers.
+        let full = self.fill[bucket] == block_size;
+        // SAFETY: `bucket < fill.len() = num_buckets` (just checked), so this
+        // is inside the buffers.
         let buffer = unsafe { self.buffers.add(bucket * block_size) };
-        if self.fill[bucket] == block_size {
+        if full {
             block_ids[self.write / block_size] = bucket as u16;
             // SAFETY: the holes `[write, read)` number as many as the
             // buffered elements, of which this buffer alone has

@@ -162,7 +162,8 @@ impl<T> Classifier<T> {
                 // `is_less` returned, and `k < L`, so
                 // `b - 1 < 2^L - 1 = tree.len()`.
                 debug_assert!(*b - 1 < self.tree.len());
-                // SAFETY: as above, `b - 1` is in bounds.
+                // SAFETY: as above, `b - 1` is in bounds. (Checked indexing
+                // made u64 sorts ~20% slower, clamping the index ~15%.)
                 let splitter = unsafe { self.tree.get_unchecked(*b - 1) };
                 // Go right iff splitter < x, so leaves hold
                 // `s_j < x <= s_{j+1}`.
