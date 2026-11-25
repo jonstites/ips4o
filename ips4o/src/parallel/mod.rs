@@ -17,8 +17,9 @@
 //! 5. **Cleanup**, parallel over buckets ([`cleanup`]).
 //! 6. **Splitter reinsertion**, sequentially.
 //!
-//! Then the buckets are sorted in parallel: big ones with another parallel
-//! partitioning step, small ones with the sequential sort.
+//! Then the buckets are sorted in parallel: ones holding at least about 1.5
+//! threads' shares of the input with another parallel partitioning step,
+//! the rest with the sequential sort (see [`recurse`]).
 //!
 //! Each phase is one [`tasks::for_each`], which returns when all of its
 //! tasks have finished: that is the barrier. No task ever waits for a task
@@ -120,7 +121,9 @@ where
     }
     let depth_limit = 2 * v.len().ilog2();
     let pool = ScratchPool::new(block_size::<T, C>());
-    recurse::<T, F, C>(v, compare, seed, depth_limit, &pool);
+    // One thread's share of the input (see `recurse`).
+    let share = v.len().div_ceil(tasks::num_threads());
+    recurse::<T, F, C>(v, compare, seed, depth_limit, share, &pool);
 }
 
 /// Pairs checked sequentially before [`sort_if_presorted`] spawns tasks.
@@ -220,13 +223,28 @@ fn stripes_for<C: Config>(len: usize) -> usize {
     tasks::num_threads().min(len / C::PAR_MIN_STRIPE)
 }
 
-fn recurse<T, F, C>(v: &mut [T], compare: &F, seed: u64, depth_limit: u32, pool: &ScratchPool<T>)
-where
+/// Sorts `v`: with a parallel partitioning step and parallel recursion if
+/// it is big enough, else sequentially.
+///
+/// `share` is one thread's share of the whole input. A bucket gets about one
+/// stripe (thread) per share it holds, as in C++ IPS⁴o, so a bucket smaller
+/// than about 1.5 shares is sorted sequentially. By then all threads are
+/// busy with buckets anyway; a parallel step per bucket would only add
+/// phase barriers (2²² u64 with many duplicates sorted 2x slower when every
+/// bucket over `2 * PAR_MIN_STRIPE` got one).
+fn recurse<T, F, C>(
+    v: &mut [T],
+    compare: &F,
+    seed: u64,
+    depth_limit: u32,
+    share: usize,
+    pool: &ScratchPool<T>,
+) where
     T: Send + Sync,
     F: Fn(&T, &T) -> Ordering + Sync,
     C: Config,
 {
-    let stripes = stripes_for::<C>(v.len());
+    let stripes = stripes_for::<C>(v.len()).min((v.len() + share / 2) / share);
     if stripes < 2 || depth_limit == 0 || v.len() <= base_case_size::<T, C>() {
         let mut scratch = pool.take();
         inplace::sort_unchecked_with::<T, _, C>(
@@ -256,7 +274,7 @@ where
     }
 
     tasks::for_each(buckets, |(bucket, seed)| {
-        recurse::<T, F, C>(bucket, compare, seed, depth_limit - 1, pool)
+        recurse::<T, F, C>(bucket, compare, seed, depth_limit - 1, share, pool)
     });
 }
 
