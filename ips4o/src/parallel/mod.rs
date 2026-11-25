@@ -42,6 +42,7 @@ use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::classifier::{Classifier, select_splitters};
 use crate::config::{Config, base_case_size, block_size};
@@ -114,12 +115,103 @@ where
     if mem::size_of::<T>() == 0 || v.len() < 2 {
         return;
     }
-    if inplace::sort_if_presorted(v, &mut |a, b| compare(a, b)) {
+    if sort_if_presorted::<T, F, C>(v, compare) {
         return;
     }
     let depth_limit = 2 * v.len().ilog2();
     let pool = ScratchPool::new(block_size::<T, C>());
     recurse::<T, F, C>(v, compare, seed, depth_limit, &pool);
+}
+
+/// Pairs checked sequentially before [`sort_if_presorted`] spawns tasks.
+/// Unsorted input almost always fails within a few comparisons, so it
+/// never pays for spawning.
+const PRESORTED_PREFIX: usize = 64;
+
+/// Pairs each task checks between looks at the shared stop flag.
+const PRESORTED_PIECE: usize = 1024;
+
+/// [`inplace::sort_if_presorted`], with the scan and the reversal split
+/// across threads: same result, and the same comparisons (each adjacent
+/// pair once, plus one to pick the direction) when the input is presorted.
+/// Unsorted input stops early: a short sequential prefix, then each task
+/// stops at its first pair out of order, or soon after another task's.
+///
+/// Panic-safe: only compares, and reverses with swaps.
+pub(crate) fn sort_if_presorted<T, F, C>(v: &mut [T], compare: &F) -> bool
+where
+    T: Send + Sync,
+    F: Fn(&T, &T) -> Ordering + Sync,
+    C: Config,
+{
+    let n = v.len();
+    let tasks = stripes_for::<C>(n);
+    if tasks < 2 || n <= PRESORTED_PREFIX {
+        return inplace::sort_if_presorted(v, &mut |a, b| compare(a, b));
+    }
+    let descending = compare(&v[n - 1], &v[0]) == Ordering::Less;
+    let in_order = |w: &[T]| {
+        if descending {
+            compare(&w[0], &w[1]) != Ordering::Less
+        } else {
+            compare(&w[1], &w[0]) != Ordering::Less
+        }
+    };
+    if !v[..PRESORTED_PREFIX].windows(2).all(in_order) {
+        return false;
+    }
+
+    // The pairs from `PRESORTED_PREFIX - 1` on, split into `tasks` ranges
+    // of pair indices. A task's slice extends one element past its range,
+    // so the pair across each boundary is checked once.
+    let rest = &v[PRESORTED_PREFIX - 1..];
+    let pairs = rest.len() - 1;
+    let per_task = pairs.div_ceil(tasks);
+    let out_of_order = AtomicBool::new(false);
+    tasks::for_each((0..pairs).step_by(per_task).collect(), |start: usize| {
+        let end = (start + per_task).min(pairs);
+        // Pairs `i..j` are the windows of `rest[i..=j]`.
+        let mut i = start;
+        while i < end {
+            if out_of_order.load(Relaxed) {
+                return;
+            }
+            let j = (i + PRESORTED_PIECE).min(end);
+            if !rest[i..=j].windows(2).all(in_order) {
+                out_of_order.store(true, Relaxed);
+                return;
+            }
+            i = j;
+        }
+    });
+    if out_of_order.into_inner() {
+        return false;
+    }
+    if descending {
+        reverse(v, tasks);
+    }
+    true
+}
+
+/// Reverses `v` in parallel, as `tasks` pairs of chunks swapped end to end.
+fn reverse<T: Send>(v: &mut [T], tasks: usize) {
+    let half = v.len() / 2;
+    let (front, rest) = v.split_at_mut(half);
+    // The middle element of an odd-length slice stays put.
+    let skip = rest.len() - half;
+    let back = &mut rest[skip..];
+    let chunk = half.div_ceil(tasks);
+    // Front chunk `k` holds `front[k * chunk..]`; its mirror is the `k`-th
+    // chunk from the end of `back`, of the same length.
+    let pairs = front
+        .chunks_mut(chunk)
+        .zip(back.rchunks_mut(chunk))
+        .collect();
+    tasks::for_each(pairs, |(x, y): (&mut [T], &mut [T])| {
+        for (a, b) in x.iter_mut().zip(y.iter_mut().rev()) {
+            mem::swap(a, b);
+        }
+    });
 }
 
 /// Number of stripes to partition `len` elements with: one per thread, but
