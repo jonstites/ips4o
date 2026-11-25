@@ -22,6 +22,7 @@
 //! dropped twice, or accessed out of bounds.
 
 #![deny(unsafe_op_in_unsafe_fn)]
+#![warn(clippy::undocumented_unsafe_blocks)]
 #![warn(missing_docs)]
 
 use std::cmp::Ordering;

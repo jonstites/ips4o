@@ -89,8 +89,8 @@ pub(super) unsafe fn cleanup<T: Send>(
             data: data.get(),
             ranges: [head, tail],
         };
-        // SAFETY (all fills): each source holds this bucket's elements and
-        // is moved from; the holes are this bucket's empty slots. Different
+        // SAFETY: for all fills here: each source holds this bucket's
+        // elements and is moved from; the holes are this bucket's empty slots. Different
         // buckets use disjoint holes and sources.
         unsafe {
             holes.fill(spills.get().add(b * bs), spill_lens[b]);

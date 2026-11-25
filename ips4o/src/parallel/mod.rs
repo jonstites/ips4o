@@ -262,8 +262,9 @@ where
     if let Err(payload) = classified {
         // `rayon::scope` has run every task to completion, so nothing else
         // touches the stripes now.
-        // SAFETY: the state each finished stripe is in (see `restore_stripe`).
         for i in (0..stripes).filter(|&i| done[i]) {
+            // SAFETY: stripe `i` finished local classification, so it and
+            // its scratch are in the state `restore_stripe` expects.
             unsafe {
                 restore_stripe(
                     data.get().add(i * stripe_len),
