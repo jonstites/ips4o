@@ -1,4 +1,4 @@
-//! The shared test suite, run against the reference, in-place and parallel
+//! The shared test suite, run against the reference, sequential and parallel
 //! sorts under each test configuration, plus differential tests against the
 //! reference.
 
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 use crate::config::{Config, DefaultConfig, base_case_size, block_size};
 use crate::test_util::*;
 use crate::util::Rng;
-use crate::{inplace, parallel, reference};
+use crate::{parallel, partition, reference, sequential};
 
 /// A sort implementation under test. Comparators are `Fn + Sync` and
 /// elements `Send + Sync`, so the same tests drive the parallel sort.
@@ -45,8 +45,8 @@ impl Sorter for Reference {
     }
 }
 
-struct InPlace;
-impl Sorter for InPlace {
+struct Sequential;
+impl Sorter for Sequential {
     const KEEPS_ELEMENTS_ON_PANIC: bool = true;
 
     fn sort<T, F, C>(v: &mut Vec<T>, compare: &F, seed: u64)
@@ -55,7 +55,7 @@ impl Sorter for InPlace {
         F: Fn(&T, &T) -> Ordering + Sync,
         C: Config,
     {
-        inplace::sort::<T, _, C>(v, &mut |a, b| compare(a, b), seed);
+        sequential::sort::<T, _, C>(v, &mut |a, b| compare(a, b), seed);
     }
 }
 
@@ -278,7 +278,7 @@ fn zero_sized_types_never_call_the_comparator<S: Sorter>() {
 /// same sizes, same elements (in any order within a bucket), same splitters
 /// in between. `partition` runs one step of the implementation under test.
 fn same_partition_as_reference<S: Sorter, C: Config>(
-    partition: impl Fn(&mut [u64], &mut Rng) -> inplace::Partition,
+    partition: impl Fn(&mut [u64], &mut Rng) -> partition::Partition,
 ) {
     for n in S::lengths::<C>()
         .into_iter()
@@ -298,10 +298,10 @@ fn same_partition_as_reference<S: Sorter, C: Config>(
     }
 }
 
-fn inplace_partition_matches_reference<C: Config>() {
-    same_partition_as_reference::<InPlace, C>(|v, rng| {
-        let mut scratch = inplace::Scratch::new(block_size::<u64, C>());
-        inplace::partition::<_, _, C>(v, &mut u64::cmp, rng, &mut scratch)
+fn sequential_partition_matches_reference<C: Config>() {
+    same_partition_as_reference::<Sequential, C>(|v, rng| {
+        let mut scratch = partition::Scratch::new(block_size::<u64, C>());
+        sequential::partition::<_, _, C>(v, &mut u64::cmp, rng, &mut scratch)
     });
 }
 
@@ -331,16 +331,16 @@ macro_rules! suite {
                 #[test] #[cfg_attr(miri, ignore = "safe code: nothing for Miri to check")] fn garbage() { garbage_comparator::<Reference, $config>() }
             })*
         }
-        mod inplace_sort {
+        mod sequential_sort {
             use super::*;
             $(mod $module {
                 use super::*;
-                #[test] fn patterns() { sorts_patterns::<InPlace, $config>() }
-                #[test] fn tracked_with_duplicates() { sorts_tracked_with_duplicates::<InPlace, $config>() }
-                #[test] fn interior_mutation() { survives_interior_mutation::<InPlace, $config>() }
-                #[test] fn panics() { comparator_panics::<InPlace, $config>() }
-                #[test] fn garbage() { garbage_comparator::<InPlace, $config>() }
-                #[test] fn same_partition_as_reference() { inplace_partition_matches_reference::<$config>() }
+                #[test] fn patterns() { sorts_patterns::<Sequential, $config>() }
+                #[test] fn tracked_with_duplicates() { sorts_tracked_with_duplicates::<Sequential, $config>() }
+                #[test] fn interior_mutation() { survives_interior_mutation::<Sequential, $config>() }
+                #[test] fn panics() { comparator_panics::<Sequential, $config>() }
+                #[test] fn garbage() { garbage_comparator::<Sequential, $config>() }
+                #[test] fn same_partition_as_reference() { sequential_partition_matches_reference::<$config>() }
             })*
         }
         mod parallel_sort {
@@ -383,15 +383,15 @@ macro_rules! per_impl {
 
 per_impl! {
     reference_only => Reference,
-    inplace_only => InPlace,
+    sequential_only => Sequential,
     parallel_only => Parallel,
 }
 
 // The reference sort has no presorted check.
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
-fn inplace_presorted_linear() {
-    presorted_input_is_linear::<InPlace>();
+fn sequential_presorted_linear() {
+    presorted_input_is_linear::<Sequential>();
 }
 
 #[test]

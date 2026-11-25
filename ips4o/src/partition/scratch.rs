@@ -1,5 +1,5 @@
-//! Working memory for the in-place sort, allocated once per sort call and
-//! reused by every partitioning step.
+//! Working memory for partitioning steps, allocated once per sort call (once
+//! per stripe in the parallel sort) and reused by every step.
 
 use std::mem::MaybeUninit;
 

@@ -1,5 +1,4 @@
-//! Phases 4 and 5 (5 and 6 of the parallel sort): cleanup and splitter
-//! reinsertion.
+//! Phase 5: cleanup, the parts shared by the sequential and parallel sorts.
 //!
 //! Cleanup completes each bucket `[start, end)`. After block permutation, a
 //! bucket looks like this (`|` marks block boundaries, `B` the block size):
@@ -23,17 +22,14 @@
 //! not yet in its range.
 //!
 //! A bucket's head must be empty before it is filled, that is, the previous
-//! bucket's spill must have moved out. The sequential sort ([`cleanup`])
-//! handles buckets in order; the parallel sort first moves every spill out
-//! of the way.
+//! bucket's spill must have moved out. The sequential sort
+//! (`sequential::cleanup`) handles buckets in order; the parallel sort
+//! (`parallel::cleanup`) first moves every spill out of the way.
 
-use std::mem;
 use std::ops::Range;
 use std::ptr;
 
-use super::Scratch;
 use super::permute::Placed;
-use crate::classifier::BucketLayout;
 
 impl Placed<'_> {
     /// Where bucket `b`'s area starts, and where its placed blocks
@@ -98,40 +94,6 @@ impl Placed<'_> {
     }
 }
 
-/// Cleanup for the sequential sort: fills the buckets in order, so each
-/// bucket's head was emptied by the previous bucket, which moved its spill
-/// out. The spill can then be moved straight from where it is.
-///
-/// # Safety
-///
-/// The state that block permutation returns (`placed`), for `data` and
-/// `scratch`'s overflow block, with `scratch`'s buffers holding the rest.
-pub(super) unsafe fn cleanup<T>(data: *mut T, placed: &Placed<'_>, scratch: &mut Scratch<T>) {
-    let bs = scratch.block_size;
-    let buffers = scratch.buffers_ptr();
-    let overflow = scratch.overflow_ptr();
-    for (b, fill) in scratch.buffer_fill[..placed.write.len()]
-        .iter_mut()
-        .enumerate()
-    {
-        // Pointer arithmetic only: an empty spill may lie past the end.
-        let spill = data.wrapping_add(placed.spill(b).start);
-        let fill = mem::take(fill);
-        // SAFETY: buckets before `b` are done, so `b`'s head is empty; its
-        // spill (in later buckets' ranges) and its buffer (with `fill`
-        // elements) hold its remaining elements.
-        unsafe {
-            placed.fill_bucket(
-                data,
-                b,
-                spill,
-                overflow,
-                [(buffers.add(b * bs).cast_const(), fill)],
-            )
-        };
-    }
-}
-
 /// Up to two runs of uninitialized slots in `data`, filled in order.
 struct Holes<T> {
     data: *mut T,
@@ -166,55 +128,4 @@ impl<T> Holes<T> {
     fn is_full(&self) -> bool {
         self.ranges.iter().all(Range::is_empty)
     }
-}
-
-/// Closes the `num_splitters` holes at the front of the slice, putting
-/// splitter `r` after the bucket `layout.splitter_after` names.
-///
-/// Before:  `[ holes | bucket 0 | bucket 1 | ... ]`
-/// After:   `[ bucket 0 | s_1 | bucket 1 | s_2 | ... ]`
-///
-/// Order within a bucket doesn't matter, so shifting a bucket left by `h`
-/// slots only takes moving its last `min(size, h)` elements into the holes
-/// in front of it. In total that is at most `m^2 / 2` element moves.
-///
-/// # Safety
-///
-/// `base[..num_splitters]` must be uninitialized, followed by the
-/// partitioned data with bucket sizes from `bucket_starts`. `splitters` must
-/// be the `num_splitters` splitters in sorted order.
-pub(crate) unsafe fn reinsert_splitters<T>(
-    base: *mut T,
-    num_splitters: usize,
-    bucket_starts: &[usize],
-    splitters: Vec<T>,
-    layout: BucketLayout,
-) {
-    assert_eq!(splitters.len(), num_splitters);
-    let mut splitters = splitters.into_iter();
-    // Holes occupy `[hole, hole + holes)`, directly before the next bucket.
-    let mut hole = 0;
-    let mut holes = num_splitters;
-
-    for bucket in 0..layout.num_buckets() {
-        let size = bucket_starts[bucket + 1] - bucket_starts[bucket];
-        let moved = size.min(holes);
-        // SAFETY: the bucket occupies `[hole + holes, hole + holes + size)`.
-        // Its last `moved` elements go to `[hole, hole + moved)`, which are
-        // holes. The ranges don't overlap because `2 * moved <= holes + size`.
-        unsafe {
-            ptr::copy_nonoverlapping(base.add(hole + holes + size - moved), base.add(hole), moved);
-        }
-        // The bucket now occupies `[hole, hole + size)`, the holes follow it.
-        hole += size;
-        if layout.splitter_after(bucket).is_some() {
-            assert!(holes > 0, "more splitter slots than splitters");
-            let splitter = splitters.next().expect("one splitter per slot");
-            // SAFETY: `hole` is the first of the `holes > 0` holes.
-            unsafe { base.add(hole).write(splitter) };
-            hole += 1;
-            holes -= 1;
-        }
-    }
-    assert!(holes == 0 && splitters.len() == 0, "splitters left over");
 }

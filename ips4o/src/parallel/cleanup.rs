@@ -1,6 +1,6 @@
 //! Phase 5: parallel cleanup.
 //!
-//! The sequential cleanup (`inplace::cleanup`) handles buckets in order,
+//! The sequential cleanup (`sequential::cleanup`) handles buckets in order,
 //! because each bucket's spill sits in the next bucket's head, which must
 //! be emptied before the next bucket can be filled. Here that order
 //! dependency is removed with two passes, each parallel over buckets:
@@ -15,8 +15,8 @@
 use std::ptr;
 
 use super::{SendPtr, tasks};
-use crate::inplace::permute::Placed;
-use crate::inplace::uninit_vec;
+use crate::partition::permute::Placed;
+use crate::partition::uninit_vec;
 
 /// # Safety
 ///

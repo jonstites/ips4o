@@ -35,10 +35,11 @@ mod config;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
-mod inplace;
 #[cfg(feature = "parallel")]
 mod parallel;
+mod partition;
 pub mod reference;
+mod sequential;
 mod util;
 
 #[cfg(test)]
@@ -57,7 +58,7 @@ use util::random_seed;
 /// assert_eq!(v, [1, 2, 3, 4, 5]);
 /// ```
 pub fn sort_unstable<T: Ord>(v: &mut [T]) {
-    inplace::sort::<T, _, DefaultConfig>(v, &mut T::cmp, random_seed());
+    sequential::sort::<T, _, DefaultConfig>(v, &mut T::cmp, random_seed());
 }
 
 /// Sorts the slice with a comparator, without preserving the order of equal
@@ -72,7 +73,7 @@ pub fn sort_unstable_by<T, F>(v: &mut [T], mut compare: F)
 where
     F: FnMut(&T, &T) -> Ordering,
 {
-    inplace::sort::<T, _, DefaultConfig>(v, &mut compare, random_seed());
+    sequential::sort::<T, _, DefaultConfig>(v, &mut compare, random_seed());
 }
 
 /// Sorts the slice with a key extraction function, without preserving the

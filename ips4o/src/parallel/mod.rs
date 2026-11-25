@@ -1,19 +1,19 @@
 //! The parallel sort, on rayon (on scoped threads under Miri; see
 //! [`tasks`]).
 //!
-//! A parallel partitioning step ([`partition`]) runs the sequential phases
-//! with the work split across `t` *stripes* (block-aligned slices of the
-//! input) and tasks:
+//! A parallel partitioning step ([`partition()`]) runs the phases of
+//! [`crate::partition`] with the work split across `t` *stripes*
+//! (block-aligned slices of the input) and tasks:
 //!
 //! 1. **Splitters**, sequentially, as in the sequential sort.
 //! 2. **Local classification**, one task per stripe, each with its own
-//!    buffers (`inplace::local::classify` on the stripe; see
+//!    buffers (`partition::local::classify` on the stripe; see
 //!    [`classify_stripes`]).
 //! 3. **Bookkeeping**, sequentially: bucket sizes, and within each bucket's
 //!    area, full blocks moved to the front over the gaps that stripes left
 //!    (see [`compact_areas`]).
 //! 4. **Block permutation**, `t` tasks sharing atomic bucket pointers
-//!    (`inplace::permute`).
+//!    (`partition::permute`).
 //! 5. **Cleanup**, parallel over buckets ([`cleanup`]).
 //! 6. **Splitter reinsertion**, sequentially.
 //!
@@ -47,8 +47,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::classifier::{Classifier, select_splitters};
 use crate::config::{Config, base_case_size, block_size};
-use crate::inplace::permute::{BlockPermutation, SharedPointers};
-use crate::inplace::{self, Partition, Scratch, SplitterGuard, local};
+use crate::partition::permute::{BlockPermutation, SharedPointers};
+use crate::partition::{self, Partition, Scratch, SplitterGuard, local};
+use crate::sequential;
 use crate::util::{AbortOnUnwind, Rng};
 
 /// A raw pointer that may cross threads. Every use documents why the
@@ -134,7 +135,7 @@ const PRESORTED_PREFIX: usize = 64;
 /// Pairs each task checks between looks at the shared stop flag.
 const PRESORTED_PIECE: usize = 1024;
 
-/// [`inplace::sort_if_presorted`], with the scan and the reversal split
+/// [`sequential::sort_if_presorted`], with the scan and the reversal split
 /// across threads: same result, and the same comparisons (each adjacent
 /// pair once, plus one to pick the direction) when the input is presorted.
 /// Unsorted input stops early: a short sequential prefix, then each task
@@ -150,7 +151,7 @@ where
     let n = v.len();
     let tasks = stripes_for::<C>(n);
     if tasks < 2 || n <= PRESORTED_PREFIX {
-        return inplace::sort_if_presorted(v, &mut |a, b| compare(a, b));
+        return sequential::sort_if_presorted(v, &mut |a, b| compare(a, b));
     }
     let descending = compare(&v[n - 1], &v[0]) == Ordering::Less;
     let in_order = |w: &[T]| {
@@ -247,7 +248,7 @@ fn recurse<T, F, C>(
     let stripes = stripes_for::<C>(v.len()).min((v.len() + share / 2) / share);
     if stripes < 2 || depth_limit == 0 || v.len() <= base_case_size::<T, C>() {
         let mut scratch = pool.take();
-        inplace::sort_unchecked_with::<T, _, C>(
+        sequential::sort_unchecked_with::<T, _, C>(
             v,
             &mut |a, b| compare(a, b),
             seed,
@@ -280,7 +281,7 @@ fn recurse<T, F, C>(
 
 /// One parallel partitioning step over at most `stripes` stripes (fewer if
 /// the input has fewer blocks). Same result layout as
-/// `inplace::partition`: with the same `rng`, it picks the same splitters
+/// `sequential::partition`: with the same `rng`, it picks the same splitters
 /// and produces the same buckets.
 pub(crate) fn partition<T, F, C>(
     v: &mut [T],
@@ -302,7 +303,7 @@ where
     let bs = block_size::<T, C>();
     // From here on, all access goes through `base`, until we return.
     let base = v.as_mut_ptr();
-    // SAFETY: as in `inplace::partition`.
+    // SAFETY: as in `sequential::partition`.
     let splitters = unsafe { SplitterGuard::take(base, layout) };
 
     // SAFETY: `m <= n`.
@@ -339,7 +340,7 @@ where
             *total += size;
         }
     }
-    let bucket_starts = inplace::bucket_starts(&sizes, len);
+    let bucket_starts = partition::bucket_starts(&sizes, len);
 
     let mut ids = vec![0u16; len / bs];
     for (i, scratch) in scratches.iter().enumerate() {

@@ -107,7 +107,7 @@ impl<T: Ord + Clone + std::fmt::Debug> Partition<T> {
     /// left `v` as described by `got`, against this one (same input, same
     /// seed): same layout, same buckets (as multisets), and the same
     /// splitters in between.
-    pub(crate) fn check(&self, v: &[T], got: &crate::inplace::Partition) -> Result<(), String> {
+    pub(crate) fn check(&self, v: &[T], got: &crate::partition::Partition) -> Result<(), String> {
         if got.layout != self.layout {
             return Err(format!(
                 "layout {:?}, expected {:?}",
