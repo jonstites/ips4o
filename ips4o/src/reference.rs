@@ -101,6 +101,61 @@ pub(crate) struct Partition<T> {
     pub(crate) splitters: Vec<T>,
 }
 
+#[cfg(any(test, feature = "fuzzing"))]
+impl<T: Ord + Clone + std::fmt::Debug> Partition<T> {
+    /// Checks one partitioning step of an in-place implementation, which
+    /// left `v` as described by `got`, against this one (same input, same
+    /// seed): same layout, same buckets (as multisets), and the same
+    /// splitters in between.
+    pub(crate) fn check(&self, v: &[T], got: &crate::inplace::Partition) -> Result<(), String> {
+        if got.layout != self.layout {
+            return Err(format!(
+                "layout {:?}, expected {:?}",
+                got.layout, self.layout
+            ));
+        }
+        let mut splitters = self.splitters.iter();
+        let mut end = 0;
+        for (b, (range, want)) in got.bucket_ranges().zip(&self.buckets).enumerate() {
+            if range.start != end {
+                return Err(format!(
+                    "bucket {b} starts at {}, expected {end}",
+                    range.start
+                ));
+            }
+            if range.len() != want.len() {
+                return Err(format!(
+                    "bucket {b}: size {}, expected {}",
+                    range.len(),
+                    want.len()
+                ));
+            }
+            let mut have = v[range.clone()].to_vec();
+            have.sort_unstable();
+            let mut want = want.clone();
+            want.sort_unstable();
+            if have != want {
+                return Err(format!("bucket {b}: contents {have:?}, expected {want:?}"));
+            }
+            end = range.end;
+            if got.layout.splitter_after(b).is_some() {
+                let expected = splitters.next();
+                if v.get(end) != expected {
+                    return Err(format!(
+                        "splitter after bucket {b}: {:?}, expected {expected:?}",
+                        v.get(end)
+                    ));
+                }
+                end += 1;
+            }
+        }
+        if end != v.len() {
+            return Err(format!("buckets cover {end} of {} elements", v.len()));
+        }
+        Ok(())
+    }
+}
+
 /// One partitioning step. Requires `v.len() > base_case_size::<T, C>()`.
 pub(crate) fn partition<T, F, C>(mut v: Vec<T>, compare: &mut F, rng: &mut Rng) -> Partition<T>
 where

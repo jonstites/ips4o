@@ -77,40 +77,5 @@ fn check_partition_with<C: Config>(input: &[u64], seed: u64, stripes: usize) -> 
         parallel::partition::<_, _, C>(&mut v, &u64::cmp, &mut Rng::new(seed), stripes, &pool)
     };
 
-    if got.layout != expected.layout {
-        return Err(format!(
-            "layout {:?}, expected {:?}",
-            got.layout, expected.layout
-        ));
-    }
-    let mut splitters = expected.splitters.iter();
-    let mut pos = 0;
-    for (b, want) in expected.buckets.iter().enumerate() {
-        let size = got.bucket_starts[b + 1] - got.bucket_starts[b];
-        if size != want.len() {
-            return Err(format!("bucket {b}: size {size}, expected {}", want.len()));
-        }
-        let mut have = v[pos..pos + size].to_vec();
-        have.sort_unstable();
-        let mut want = want.clone();
-        want.sort_unstable();
-        if have != want {
-            return Err(format!("bucket {b}: contents {have:?}, expected {want:?}"));
-        }
-        pos += size;
-        if got.layout.splitter_after(b).is_some() {
-            let expected = splitters.next();
-            if Some(&v[pos]) != expected {
-                return Err(format!(
-                    "splitter after bucket {b}: {}, expected {expected:?}",
-                    v[pos]
-                ));
-            }
-            pos += 1;
-        }
-    }
-    if pos != v.len() {
-        return Err(format!("buckets cover {pos} of {} elements", v.len()));
-    }
-    Ok(())
+    expected.check(&v, &got)
 }

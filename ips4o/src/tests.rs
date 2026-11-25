@@ -282,29 +282,9 @@ fn same_partition_as_reference<S: Sorter, C: Config>(
             let mut v = input;
             let got = partition(&mut v, &mut Rng::new(seed));
 
-            let context = format!("pattern {name}, n={n}");
-            assert_eq!(got.layout, expected.layout, "{context}");
-            let mut splitters = expected.splitters.iter();
-            let mut pos = 0;
-            for (b, want) in expected.buckets.iter().enumerate() {
-                let size = got.bucket_starts[b + 1] - got.bucket_starts[b];
-                assert_eq!(size, want.len(), "{context}: size of bucket {b}");
-                let mut have = v[pos..pos + size].to_vec();
-                have.sort_unstable();
-                let mut want = want.clone();
-                want.sort_unstable();
-                assert_eq!(have, want, "{context}: contents of bucket {b}");
-                pos += size;
-                if got.layout.splitter_after(b).is_some() {
-                    assert_eq!(
-                        Some(&v[pos]),
-                        splitters.next(),
-                        "{context}: splitter after bucket {b}"
-                    );
-                    pos += 1;
-                }
+            if let Err(e) = expected.check(&v, &got) {
+                panic!("pattern {name}, n={n}: {e}");
             }
-            assert_eq!(pos, n, "{context}");
         }
     }
 }
