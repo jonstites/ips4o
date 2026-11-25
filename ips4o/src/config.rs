@@ -81,6 +81,17 @@ pub(crate) fn block_size<T, C: Config>() -> usize {
     (C::BLOCK_BYTES / size_of::<T>().max(1)).max(1)
 }
 
+/// The most levels of partitioning for `n` elements, after which a slice
+/// goes to the base case sort however big it is.
+///
+/// Each level should shrink the input by a factor of at least 2. After twice
+/// the ideal depth, give up on sampling and use std's sort. Random sampling
+/// makes this vanishingly rare; it is cheap insurance that bounds the worst
+/// case at O(n log n) regardless.
+pub(crate) fn depth_limit(n: usize) -> u32 {
+    2 * n.max(2).ilog2()
+}
+
 /// Chooses `L` (the step partitions into `2^L` buckets) for `n` elements.
 ///
 /// Like the C++ implementation, this aims for buckets that reach the

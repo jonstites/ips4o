@@ -19,7 +19,7 @@
 //!
 //! Then the buckets are sorted in parallel: ones holding at least about 1.5
 //! threads' shares of the input with another parallel partitioning step,
-//! the rest with the sequential sort (see [`recurse`]).
+//! the rest with the sequential sort (see [`ParSort::sort`]).
 //!
 //! Each phase is one [`tasks::for_each`], which returns when all of its
 //! tasks have finished: that is the barrier. No task ever waits for a task
@@ -40,13 +40,14 @@ mod cleanup;
 mod tasks;
 
 use std::cmp::Ordering;
+use std::marker::PhantomData;
 use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::classifier::Classifier;
-use crate::config::{Config, base_case_size, block_size};
+use crate::config::{Config, base_case_size, block_size, depth_limit};
 use crate::partition::permute::{BlockPermutation, SharedPointers};
 use crate::partition::{Buckets, Partition, Scratch, SplitterGuard, compact_areas, local};
 use crate::sequential;
@@ -120,11 +121,13 @@ where
     if sort_if_presorted::<T, F, C>(v, compare) {
         return;
     }
-    let depth_limit = 2 * v.len().ilog2();
-    let pool = ScratchPool::new(block_size::<T, C>());
-    // One thread's share of the input (see `recurse`).
-    let share = v.len().div_ceil(tasks::num_threads());
-    recurse::<T, F, C>(v, compare, seed, depth_limit, share, &pool);
+    let sorter = ParSort::<T, F, C> {
+        compare,
+        share: v.len().div_ceil(tasks::num_threads()),
+        pool: ScratchPool::new(block_size::<T, C>()),
+        config: PhantomData,
+    };
+    sorter.sort(v, seed, depth_limit(v.len()));
 }
 
 /// Pairs checked sequentially before [`sort_if_presorted`] spawns tasks.
@@ -224,59 +227,61 @@ fn stripes_for<C: Config>(len: usize) -> usize {
     tasks::num_threads().min(len / C::PAR_MIN_STRIPE)
 }
 
-/// Sorts `v`: with a parallel partitioning step and parallel recursion if
-/// it is big enough, else sequentially.
-///
-/// `share` is one thread's share of the whole input. A bucket gets about one
-/// stripe (thread) per share it holds, as in C++ IPS⁴o, so a bucket smaller
-/// than about 1.5 shares is sorted sequentially. By then all threads are
-/// busy with buckets anyway; a parallel step per bucket would only add
-/// phase barriers (2²² u64 with many duplicates sorted 2x slower when every
-/// bucket over `2 * PAR_MIN_STRIPE` got one).
-fn recurse<T, F, C>(
-    v: &mut [T],
-    compare: &F,
-    seed: u64,
-    depth_limit: u32,
+/// The state that every task of one parallel sort shares.
+struct ParSort<'a, T, F, C> {
+    compare: &'a F,
+    /// One thread's share of the whole input (see [`ParSort::sort`]).
     share: usize,
-    pool: &ScratchPool<T>,
-) where
+    pool: ScratchPool<T>,
+    config: PhantomData<fn() -> C>,
+}
+
+impl<T, F, C> ParSort<'_, T, F, C>
+where
     T: Send + Sync,
     F: Fn(&T, &T) -> Ordering + Sync,
     C: Config,
 {
-    let stripes = stripes_for::<C>(v.len()).min((v.len() + share / 2) / share);
-    if stripes < 2 || depth_limit == 0 || v.len() <= base_case_size::<T, C>() {
-        let mut scratch = pool.take();
-        sequential::sort_unchecked_with::<T, _, C>(
-            v,
-            &mut |a, b| compare(a, b),
-            seed,
-            depth_limit,
-            &mut scratch,
-        );
-        pool.give(scratch);
-        return;
+    /// Sorts `v`: with a parallel partitioning step and parallel recursion
+    /// if it is big enough, else sequentially. Skips the entry checks
+    /// (zero-sized types, presorted input).
+    ///
+    /// A bucket gets about one stripe (thread) per `share` it holds, as in
+    /// C++ IPS⁴o, so a bucket smaller than about 1.5 shares is sorted
+    /// sequentially. By then all threads are busy with buckets anyway; a
+    /// parallel step per bucket would only add phase barriers (2²² u64 with
+    /// many duplicates sorted 2x slower when every bucket over
+    /// `2 * PAR_MIN_STRIPE` got one).
+    fn sort(&self, v: &mut [T], seed: u64, depth_limit: u32) {
+        let share = self.share;
+        let stripes = stripes_for::<C>(v.len()).min((v.len() + share / 2) / share);
+        if stripes < 2 || depth_limit == 0 || v.len() <= base_case_size::<T, C>() {
+            let mut scratch = self.pool.take();
+            let compare = &mut |a: &T, b: &T| (self.compare)(a, b);
+            sequential::Sorter::<T, _, C>::new(compare, seed, &mut scratch).sort(v, depth_limit);
+            self.pool.give(scratch);
+            return;
+        }
+
+        let mut rng = Rng::new(seed);
+        let part = partition::<T, F, C>(v, self.compare, &mut rng, stripes, &self.pool);
+
+        // Cut `v` into the disjoint buckets that still need sorting.
+        let mut buckets = Vec::new();
+        let mut rest = v;
+        let mut consumed = 0;
+        for range in part.buckets_to_sort() {
+            let (_, tail) = mem::take(&mut rest).split_at_mut(range.start - consumed);
+            let (bucket, tail) = tail.split_at_mut(range.len());
+            rest = tail;
+            consumed = range.end;
+            buckets.push((bucket, rng.next_u64()));
+        }
+
+        tasks::for_each(buckets, |(bucket, seed)| {
+            self.sort(bucket, seed, depth_limit - 1)
+        });
     }
-
-    let mut rng = Rng::new(seed);
-    let part = partition::<T, F, C>(v, compare, &mut rng, stripes, pool);
-
-    // Cut `v` into the disjoint buckets that still need sorting.
-    let mut buckets = Vec::new();
-    let mut rest = v;
-    let mut consumed = 0;
-    for range in part.buckets_to_sort() {
-        let (_, tail) = mem::take(&mut rest).split_at_mut(range.start - consumed);
-        let (bucket, tail) = tail.split_at_mut(range.len());
-        rest = tail;
-        consumed = range.end;
-        buckets.push((bucket, rng.next_u64()));
-    }
-
-    tasks::for_each(buckets, |(bucket, seed)| {
-        recurse::<T, F, C>(bucket, compare, seed, depth_limit - 1, share, pool)
-    });
 }
 
 /// One parallel partitioning step over at most `stripes` stripes (fewer if

@@ -2,9 +2,10 @@
 //! [`crate::partition`] on one thread) and recurses into the buckets.
 
 use std::cmp::Ordering;
+use std::marker::PhantomData;
 use std::mem;
 
-use crate::config::{Config, base_case_size, block_size};
+use crate::config::{Config, base_case_size, block_size, depth_limit};
 use crate::partition::permute::Placed;
 use crate::partition::permute::{BlockPermutation, LocalPointers};
 use crate::partition::{Buckets, Partition, Scratch, SplitterGuard, local};
@@ -23,36 +24,47 @@ where
     if sort_if_presorted(v, compare) {
         return;
     }
-    // See `reference::sort_with_config` for the reasoning.
-    let depth_limit = 2 * v.len().ilog2();
-    sort_unchecked::<T, F, C>(v, compare, seed, depth_limit);
+    let mut scratch = Scratch::new(block_size::<T, C>());
+    Sorter::<T, F, C>::new(compare, seed, &mut scratch).sort(v, depth_limit(v.len()));
 }
 
-/// The sort after the entry checks (zero-sized types, presorted input):
-/// partitions recursively, with at most `depth_limit` levels.
-pub(crate) fn sort_unchecked<T, F, C>(v: &mut [T], compare: &mut F, seed: u64, depth_limit: u32)
+/// The state that every level of one sequential sort shares.
+pub(crate) struct Sorter<'a, T, F, C> {
+    compare: &'a mut F,
+    rng: Rng,
+    /// Empty buffers between partitioning steps.
+    scratch: &'a mut Scratch<T>,
+    config: PhantomData<fn() -> C>,
+}
+
+impl<'a, T, F, C> Sorter<'a, T, F, C>
 where
     F: FnMut(&T, &T) -> Ordering,
     C: Config,
 {
-    let mut scratch = Scratch::new(block_size::<T, C>());
-    sort_unchecked_with::<T, F, C>(v, compare, seed, depth_limit, &mut scratch);
-}
+    /// `scratch` must have empty buffers, for `T` and `C`'s block size; it
+    /// is left empty again after each sort.
+    pub(crate) fn new(compare: &'a mut F, seed: u64, scratch: &'a mut Scratch<T>) -> Self {
+        Sorter {
+            compare,
+            rng: Rng::new(seed),
+            scratch,
+            config: PhantomData,
+        }
+    }
 
-/// [`sort_unchecked`] with caller-provided scratch space (empty buffers,
-/// for `T` and `C`'s block size), which is left empty again on return.
-pub(crate) fn sort_unchecked_with<T, F, C>(
-    v: &mut [T],
-    compare: &mut F,
-    seed: u64,
-    depth_limit: u32,
-    scratch: &mut Scratch<T>,
-) where
-    F: FnMut(&T, &T) -> Ordering,
-    C: Config,
-{
-    let mut rng = Rng::new(seed);
-    recurse::<T, F, C>(v, compare, &mut rng, scratch, depth_limit);
+    /// Sorts `v`, partitioning recursively with at most `depth_limit`
+    /// levels. Skips the entry checks (zero-sized types, presorted input).
+    pub(crate) fn sort(&mut self, v: &mut [T], depth_limit: u32) {
+        if v.len() <= base_case_size::<T, C>() || depth_limit == 0 {
+            base_case_sort(v, self.compare);
+            return;
+        }
+        let part = partition::<T, F, C>(v, self.compare, &mut self.rng, self.scratch);
+        for range in part.buckets_to_sort() {
+            self.sort(&mut v[range], depth_limit - 1);
+        }
+    }
 }
 
 /// Handles input that is already sorted, or sorted in reverse, in O(n).
@@ -77,26 +89,6 @@ where
         return true;
     }
     false
-}
-
-fn recurse<T, F, C>(
-    v: &mut [T],
-    compare: &mut F,
-    rng: &mut Rng,
-    scratch: &mut Scratch<T>,
-    depth_limit: u32,
-) where
-    F: FnMut(&T, &T) -> Ordering,
-    C: Config,
-{
-    if v.len() <= base_case_size::<T, C>() || depth_limit == 0 {
-        base_case_sort(v, compare);
-        return;
-    }
-    let part = partition::<T, F, C>(v, compare, rng, scratch);
-    for range in part.buckets_to_sort() {
-        recurse::<T, F, C>(&mut v[range], compare, rng, scratch, depth_limit - 1);
-    }
 }
 
 /// Partitions `v` into buckets with splitters in between. Requires
