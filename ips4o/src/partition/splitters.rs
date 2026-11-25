@@ -4,6 +4,7 @@
 use std::mem::ManuallyDrop;
 use std::ptr;
 
+use super::Buckets;
 use crate::classifier::{BucketLayout, Classifier};
 use crate::util::AbortOnUnwind;
 
@@ -58,9 +59,9 @@ impl<T> SplitterGuard<T> {
     ///
     /// # Safety
     ///
-    /// The `m` slots must be followed by the fully partitioned data, with
-    /// bucket sizes from `bucket_starts`.
-    pub(crate) unsafe fn reinsert(self, bucket_starts: &[usize]) {
+    /// The `m` slots must be followed by the fully partitioned data, laid
+    /// out as `buckets` says.
+    pub(crate) unsafe fn reinsert(self, buckets: &Buckets) {
         let mut this = ManuallyDrop::new(self);
         // SAFETY: `this` is never dropped, so the classifier is taken once.
         let classifier = unsafe { ManuallyDrop::take(&mut this.classifier) };
@@ -70,7 +71,7 @@ impl<T> SplitterGuard<T> {
             reinsert_splitters(
                 this.slots,
                 layout.num_splitters(),
-                bucket_starts,
+                buckets,
                 classifier.into_sorted_splitters(),
                 layout,
             )
@@ -104,12 +105,12 @@ impl<T> Drop for SplitterGuard<T> {
 /// # Safety
 ///
 /// `base[..num_splitters]` must be uninitialized, followed by the
-/// partitioned data with bucket sizes from `bucket_starts`. `splitters` must
-/// be the `num_splitters` splitters in sorted order.
+/// partitioned data, laid out as `buckets` says. `splitters` must be the
+/// `num_splitters` splitters in sorted order.
 unsafe fn reinsert_splitters<T>(
     base: *mut T,
     num_splitters: usize,
-    bucket_starts: &[usize],
+    buckets: &Buckets,
     splitters: Vec<T>,
     layout: BucketLayout,
 ) {
@@ -120,7 +121,7 @@ unsafe fn reinsert_splitters<T>(
     let mut holes = num_splitters;
 
     for bucket in 0..layout.num_buckets() {
-        let size = bucket_starts[bucket + 1] - bucket_starts[bucket];
+        let size = buckets.range(bucket).len();
         let moved = size.min(holes);
         // SAFETY: the bucket occupies `[hole + holes, hole + holes + size)`.
         // Its last `moved` elements go to `[hole, hole + moved)`, which are

@@ -31,8 +31,8 @@ pub(super) unsafe fn cleanup<T: Send>(
     buffers: &[SendPtr<T>],
     fills: &[&[usize]],
 ) {
-    let bs = placed.block_size;
-    let num_buckets = placed.write.len();
+    let bs = placed.buckets.block_size();
+    let num_buckets = placed.buckets.num_buckets();
 
     // Pass 1: spills out of the way.
     let mut spills = uninit_vec::<T>(num_buckets * bs);

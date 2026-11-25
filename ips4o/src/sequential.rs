@@ -8,7 +8,7 @@ use crate::classifier::select_splitters;
 use crate::config::{Config, base_case_size, block_size};
 use crate::partition::permute::Placed;
 use crate::partition::permute::{BlockPermutation, LocalPointers};
-use crate::partition::{Partition, Scratch, SplitterGuard, bucket_starts, local};
+use crate::partition::{Buckets, Partition, Scratch, SplitterGuard, local};
 use crate::util::{AbortOnUnwind, Rng, base_case_sort, is_less};
 
 /// Sorts `v` in place.
@@ -133,30 +133,27 @@ where
     // Phases 3-6 never call the comparator and must not unwind.
     let bomb = AbortOnUnwind;
 
-    // Phase 3: bookkeeping. Full blocks fill `data[..written]`, so each area
-    // already holds its full blocks at the front.
-    let bucket_starts = bucket_starts(&scratch.bucket_sizes, len);
-    let bs = scratch.block_size;
-    let filled: Vec<usize> = (0..layout.num_buckets())
+    // Phase 3: bookkeeping. Full blocks fill `data[..written]`, so each
+    // area's full blocks (those before `full_blocks`) are already at its
+    // front, and only their end needs finding.
+    let buckets = Buckets::from_sizes(&scratch.bucket_sizes, len, scratch.block_size);
+    let full_blocks = written / scratch.block_size;
+    let filled: Vec<usize> = (0..buckets.num_buckets())
         .map(|b| {
-            (written / bs).clamp(
-                bucket_starts[b].div_ceil(bs),
-                bucket_starts[b + 1].div_ceil(bs),
-            )
+            let area = buckets.area(b);
+            full_blocks.clamp(area.start, area.end)
         })
         .collect();
 
     // Phase 4: block permutation.
     let overflow = scratch.overflow_ptr();
-    // SAFETY: `local::classify` left full blocks in `data[..written]`, with
-    // ids in `scratch.block_ids`, and the rest of `data[..len]` empty. Each
-    // bucket's blocks fit in its area (see `local::classify`).
+    // SAFETY: areas hold their full blocks at the front (`filled`), with
+    // ids in `scratch.block_ids`, and the rest of `data[..len]` is empty.
+    // Each bucket's blocks fit in its area (see `local::classify`).
     let permutation = unsafe {
         BlockPermutation::<_, LocalPointers>::new(
             data,
-            len,
-            bs,
-            &bucket_starts,
+            &buckets,
             &filled,
             &scratch.block_ids,
             overflow,
@@ -170,15 +167,11 @@ where
     unsafe { cleanup(data, &placed, scratch) };
 
     // Phase 6: splitters back between the buckets.
-    // SAFETY: `data` is fully partitioned, with bucket sizes from
-    // `bucket_starts`.
-    unsafe { splitters.reinsert(&bucket_starts) };
+    // SAFETY: `data` is fully partitioned, laid out as `buckets` says.
+    unsafe { splitters.reinsert(&buckets) };
     bomb.defuse();
 
-    Partition {
-        layout,
-        bucket_starts,
-    }
+    Partition { layout, buckets }
 }
 
 /// Phase 5, cleanup, for the sequential sort: fills the buckets in order,
@@ -193,7 +186,7 @@ unsafe fn cleanup<T>(data: *mut T, placed: &Placed<'_>, scratch: &mut Scratch<T>
     let bs = scratch.block_size;
     let buffers = scratch.buffers_ptr();
     let overflow = scratch.overflow_ptr();
-    for b in 0..placed.write.len() {
+    for b in 0..placed.buckets.num_buckets() {
         // Pointer arithmetic only: an empty spill may lie past the end.
         let spill = data.wrapping_add(placed.spill(b).start);
         let fill = mem::take(&mut scratch.buffer_fill[b]);

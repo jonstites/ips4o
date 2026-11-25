@@ -13,9 +13,10 @@
 //!    stripe of it, in parallel), putting each element into its bucket's
 //!    buffer. Full buffers are written back to the front of `data` (or of
 //!    the stripe) as blocks, and their bucket ids are recorded.
-//! 3. **Bookkeeping**. Bucket boundaries ([`bucket_starts`]), and where
-//!    each bucket's full blocks end within its area. In the parallel sort,
-//!    this also moves full blocks over the gaps between stripes.
+//! 3. **Bookkeeping** ([`buckets`]). Bucket boundaries and block-aligned
+//!    areas ([`Buckets`]), and each area's full blocks moved to its front
+//!    ([`compact_areas`], parallel sort only: in the sequential sort they
+//!    already are).
 //! 4. **Block permutation** ([`permute`]). Move every full block into the
 //!    block-aligned area of its bucket.
 //! 5. **Cleanup** ([`cleanup`]). Fix the unaligned edges of each bucket and
@@ -39,6 +40,7 @@
 //! [`AbortOnUnwind`](crate::util::AbortOnUnwind), so an internal bug aborts
 //! the process instead of unwinding past half-moved data.
 
+mod buckets;
 pub(crate) mod cleanup;
 pub(crate) mod local;
 pub(crate) mod permute;
@@ -49,16 +51,17 @@ use std::ops::Range;
 
 use crate::classifier::BucketLayout;
 
+pub(crate) use buckets::{Buckets, compact_areas};
 pub(crate) use scratch::{Scratch, uninit_vec};
 pub(crate) use splitters::SplitterGuard;
 
 /// The result of one partitioning step.
 pub(crate) struct Partition {
     pub(crate) layout: BucketLayout,
-    /// Prefix sums of the bucket sizes (`num_buckets + 1` entries). Bucket
-    /// `b` ends up at `bucket_starts[b]` plus the number of splitters placed
-    /// before it.
-    pub(crate) bucket_starts: Vec<usize>,
+    /// Where the buckets were before the splitters went back in. Bucket `b`
+    /// ends up at `buckets.range(b)` shifted by the number of splitters
+    /// placed before it.
+    pub(crate) buckets: Buckets,
 }
 
 impl Partition {
@@ -67,7 +70,8 @@ impl Partition {
     pub(crate) fn bucket_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
         let mut shift = 0;
         (0..self.layout.num_buckets()).map(move |b| {
-            let range = self.bucket_starts[b] + shift..self.bucket_starts[b + 1] + shift;
+            let range = self.buckets.range(b);
+            let range = range.start + shift..range.end + shift;
             if self.layout.splitter_after(b).is_some() {
                 shift += 1;
             }
@@ -83,19 +87,4 @@ impl Partition {
             .filter(|(b, range)| !self.layout.is_equality_bucket(*b) && range.len() > 1)
             .map(|(_, range)| range)
     }
-}
-
-/// Prefix sums of the bucket sizes, which must add up to `len`: bucket `b`
-/// covers `[starts[b], starts[b + 1])` of the partitioned data (before the
-/// splitters go back in).
-pub(crate) fn bucket_starts(sizes: &[usize], len: usize) -> Vec<usize> {
-    let mut starts = Vec::with_capacity(sizes.len() + 1);
-    let mut total = 0;
-    starts.push(0);
-    for &size in sizes {
-        total += size;
-        starts.push(total);
-    }
-    assert_eq!(total, len, "bucket sizes don't add up");
-    starts
 }

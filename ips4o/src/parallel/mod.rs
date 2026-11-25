@@ -11,7 +11,7 @@
 //!    [`classify_stripes`]).
 //! 3. **Bookkeeping**, sequentially: bucket sizes, and within each bucket's
 //!    area, full blocks moved to the front over the gaps that stripes left
-//!    (see [`compact_areas`]).
+//!    (see `partition::compact_areas`).
 //! 4. **Block permutation**, `t` tasks sharing atomic bucket pointers
 //!    (`partition::permute`).
 //! 5. **Cleanup**, parallel over buckets ([`cleanup`]).
@@ -48,7 +48,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use crate::classifier::{Classifier, select_splitters};
 use crate::config::{Config, base_case_size, block_size};
 use crate::partition::permute::{BlockPermutation, SharedPointers};
-use crate::partition::{self, Partition, Scratch, SplitterGuard, local};
+use crate::partition::{Buckets, Partition, Scratch, SplitterGuard, compact_areas, local};
 use crate::sequential;
 use crate::util::{AbortOnUnwind, Rng};
 
@@ -340,7 +340,7 @@ where
             *total += size;
         }
     }
-    let bucket_starts = partition::bucket_starts(&sizes, len);
+    let buckets = Buckets::from_sizes(&sizes, len, bs);
 
     let mut ids = vec![0u16; len / bs];
     for (i, scratch) in scratches.iter().enumerate() {
@@ -353,7 +353,7 @@ where
         block * bs < stripe * stripe_len + written[stripe]
     };
     // SAFETY: the state `local::classify` leaves in each stripe.
-    let filled = unsafe { compact_areas(data.get(), len, bs, &bucket_starts, &mut ids, full) };
+    let filled = unsafe { compact_areas(data.get(), &buckets, &mut ids, full) };
 
     // Phase 4: block permutation, one task per stripe, each with its
     // stripe's swap blocks. The first stripe's overflow block serves them all.
@@ -364,9 +364,7 @@ where
     let permutation = unsafe {
         BlockPermutation::<_, SharedPointers>::new(
             data.get(),
-            len,
-            bs,
-            &bucket_starts,
+            &buckets,
             &filled,
             &ids,
             overflow.get(),
@@ -388,19 +386,15 @@ where
     unsafe { cleanup::cleanup(data, &placed, overflow, &buffers, &fills) };
 
     // Phase 6: splitters back between the buckets.
-    // SAFETY: `data` is fully partitioned, with bucket sizes from
-    // `bucket_starts`.
-    unsafe { splitters.reinsert(&bucket_starts) };
+    // SAFETY: `data` is fully partitioned, laid out as `buckets` says.
+    unsafe { splitters.reinsert(&buckets) };
     bomb.defuse();
 
     // The buffers are empty again; keep them for the next step.
     for scratch in scratches {
         pool.give(scratch);
     }
-    Partition {
-        layout,
-        bucket_starts,
-    }
+    Partition { layout, buckets }
 }
 
 /// Phase 2: local classification of each stripe of `data[..len]` (all
@@ -474,52 +468,6 @@ where
         panic::resume_unwind(payload);
     }
     written
-}
-
-/// Within each bucket's area, moves the full blocks to the front, so that
-/// each area is `[full blocks | empty]` as block permutation expects. After
-/// local classification, full blocks only sit at the start of each stripe,
-/// so an area spanning a stripe boundary has a gap in the middle. Returns,
-/// for each bucket, the end of its full blocks (a block index).
-///
-/// `full(block)` says whether a block position holds a full block.
-///
-/// # Safety
-///
-/// `data[..len]` as local classification leaves it in every stripe, with
-/// `ids` the bucket of each full block (by global block position).
-unsafe fn compact_areas<T>(
-    data: *mut T,
-    len: usize,
-    bs: usize,
-    bucket_starts: &[usize],
-    ids: &mut [u16],
-    full: impl Fn(usize) -> bool,
-) -> Vec<usize> {
-    let num_buckets = bucket_starts.len() - 1;
-    let blocks = len / bs;
-    (0..num_buckets)
-        .map(|b| {
-            let lo = bucket_starts[b].div_ceil(bs);
-            let hi = bucket_starts[b + 1].div_ceil(bs).min(blocks);
-            let mut write = lo;
-            for block in lo..hi {
-                if full(block) {
-                    if block != write {
-                        // SAFETY: `block` is full, `write < block` is empty
-                        // (everything full before `block` is already packed
-                        // below `write`); both are whole blocks in `data`.
-                        unsafe {
-                            ptr::copy_nonoverlapping(data.add(block * bs), data.add(write * bs), bs)
-                        };
-                        ids[write] = ids[block];
-                    }
-                    write += 1;
-                }
-            }
-            write
-        })
-        .collect()
 }
 
 /// Undoes local classification for a stripe that finished it: its holes

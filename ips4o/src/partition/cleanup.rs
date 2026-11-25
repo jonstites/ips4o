@@ -34,9 +34,10 @@ use super::permute::Placed;
 impl Placed<'_> {
     /// Where bucket `b`'s area starts, and where its placed blocks
     /// physically end (the overflow block, if any, lives elsewhere).
+    #[inline]
     fn area_and_blocks_end(&self, b: usize) -> (usize, usize) {
-        let bs = self.block_size;
-        let area = self.bucket_starts[b].div_ceil(bs) * bs;
+        let bs = self.buckets.block_size();
+        let area = self.buckets.area(b).start * bs;
         let overflow = if self.overflow_bucket == Some(b) {
             bs
         } else {
@@ -47,9 +48,10 @@ impl Placed<'_> {
 
     /// Where bucket `b`'s spill is (possibly empty). It never overlaps
     /// another bucket's spill, nor bucket `b`'s holes.
+    #[inline]
     pub(crate) fn spill(&self, b: usize) -> Range<usize> {
         let (area, blocks_end) = self.area_and_blocks_end(b);
-        let from = self.bucket_starts[b + 1].max(area);
+        let from = self.buckets.range(b).end.max(area);
         from..blocks_end.max(from)
     }
 
@@ -71,7 +73,7 @@ impl Placed<'_> {
         overflow: *const T,
         buffers: impl IntoIterator<Item = (*const T, usize)>,
     ) {
-        let (start, end) = (self.bucket_starts[b], self.bucket_starts[b + 1]);
+        let Range { start, end } = self.buckets.range(b);
         let (area, blocks_end) = self.area_and_blocks_end(b);
         let head = start..area.min(end);
         let tail = blocks_end.min(end).max(head.end)..end;
@@ -84,7 +86,7 @@ impl Placed<'_> {
         unsafe {
             holes.fill(spill, self.spill(b).len());
             if self.overflow_bucket == Some(b) {
-                holes.fill(overflow, self.block_size);
+                holes.fill(overflow, self.buckets.block_size());
             }
             for (buffer, count) in buffers {
                 holes.fill(buffer, count);
