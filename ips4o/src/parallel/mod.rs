@@ -354,9 +354,9 @@ where
     // SAFETY: the state `local::classify` leaves in each stripe.
     let filled = unsafe { compact_areas(data.get(), len, bs, &bucket_starts, &mut ids, full) };
 
-    // Phase 4: block permutation, one task per stripe.
-    let mut overflow_block = inplace::uninit_vec::<T>(bs);
-    let overflow = SendPtr(overflow_block.as_mut_ptr().cast::<T>());
+    // Phase 4: block permutation, one task per stripe, each with its
+    // stripe's swap blocks. The first stripe's overflow block serves them all.
+    let overflow = SendPtr(scratches[0].overflow_ptr());
     // SAFETY: areas hold their full blocks at the front (`filled`), ids
     // describe them, and the rest of each area is empty. Each bucket's
     // blocks fit in its area (see `local::classify`).
@@ -371,9 +371,9 @@ where
             overflow.get(),
         )
     };
-    tasks::for_each((0..stripes).collect(), |task| {
-        let mut swap = inplace::uninit_vec::<T>(2 * bs);
-        permutation.run(task * num_buckets / stripes, &mut swap);
+    let swaps = scratches.iter_mut().map(|s| &mut s.swap[..]);
+    tasks::for_each(swaps.enumerate().collect(), |(task, swap)| {
+        permutation.run(task * num_buckets / stripes, swap);
     });
     let placed = permutation.finish();
 
