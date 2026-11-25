@@ -7,7 +7,8 @@
 //!
 //! 1. **Splitters**, sequentially, as in the sequential sort.
 //! 2. **Local classification**, one task per stripe, each with its own
-//!    buffers (`inplace::local::classify` on the stripe).
+//!    buffers (`inplace::local::classify` on the stripe; see
+//!    [`classify_stripes`]).
 //! 3. **Bookkeeping**, sequentially: bucket sizes, and within each bucket's
 //!    area, full blocks moved to the front over the gaps that stripes left
 //!    (see [`compact_areas`]).
@@ -20,30 +21,30 @@
 //! partitioning step, small ones with the sequential sort.
 //!
 //! Each phase is one [`tasks::for_each`], which returns when all of its
-//! tasks have finished: that is the barrier. No task ever waits for a task that hasn't started; the one wait
-//! inside a phase (in block permutation) is on a copy already in progress.
+//! tasks have finished: that is the barrier. No task ever waits for a task
+//! that hasn't started; the one wait inside a phase (in block permutation)
+//! is on a copy already in progress.
 //!
 //! # Panic safety
 //!
 //! As in the sequential sort, only phases 1 and 2 call the comparator. In
 //! phase 2, a stripe whose task panics restores itself (its own guard).
 //! `tasks::for_each` runs every started task to completion before passing
-//! the panic on; we catch it, restore the stripes that finished
-//! ([`restore_stripe`]), and resume unwinding, which lets the splitter guard
-//! put the splitters back. Phases 3-6 abort on unwind.
+//! the panic on; [`classify_stripes`] catches it, restores the stripes that
+//! finished ([`restore_stripe`]), and resumes unwinding, which lets the
+//! splitter guard put the splitters back. Phases 3-6 abort on unwind.
 
 mod cleanup;
 mod tasks;
 
 use std::cmp::Ordering;
-use std::mem::{self, ManuallyDrop};
+use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::sync::Mutex;
 
 use crate::classifier::{Classifier, select_splitters};
 use crate::config::{Config, base_case_size, block_size};
-use crate::inplace::cleanup::reinsert_splitters;
 use crate::inplace::permute::{BlockPermutation, SharedPointers};
 use crate::inplace::{self, Partition, Scratch, SplitterGuard, local};
 use crate::util::{AbortOnUnwind, Rng};
@@ -168,8 +169,9 @@ where
 }
 
 /// One parallel partitioning step over at most `stripes` stripes (fewer if
-/// the input has fewer blocks). Same result layout as `inplace::partition`; with the same `rng`, it picks
-/// the same splitters and produces the same buckets.
+/// the input has fewer blocks). Same result layout as
+/// `inplace::partition`: with the same `rng`, it picks the same splitters
+/// and produces the same buckets.
 pub(crate) fn partition<T, F, C>(
     v: &mut [T],
     compare: &F,
@@ -190,20 +192,8 @@ where
     let bs = block_size::<T, C>();
     // From here on, all access goes through `base`, until we return.
     let base = v.as_mut_ptr();
-
-    let bomb = AbortOnUnwind;
-    let mut sorted = Vec::with_capacity(m);
-    // SAFETY: as in `inplace::partition`: the splitters move into `sorted`,
-    // and `v[..m]` is uninitialized until reinsertion or the guard.
-    unsafe {
-        ptr::copy_nonoverlapping(base, sorted.as_mut_ptr(), m);
-        sorted.set_len(m);
-    }
-    let splitters = SplitterGuard {
-        classifier: ManuallyDrop::new(Classifier::new(sorted, layout.has_equal_buckets())),
-        slots: base,
-    };
-    bomb.defuse();
+    // SAFETY: as in `inplace::partition`.
+    let splitters = unsafe { SplitterGuard::take(base, layout) };
 
     // SAFETY: `m <= n`.
     let data = SendPtr(unsafe { base.add(m) });
@@ -212,67 +202,34 @@ where
     let stripe_len = len.div_ceil(stripes).div_ceil(bs) * bs;
     let stripes = len.div_ceil(stripe_len);
 
-    // Phase 2: classify the stripes in parallel.
+    // Phase 2: classify the stripes in parallel. If the comparator panics,
+    // the stripes are restored, and the splitter guard puts the splitters
+    // back while unwinding.
     let mut scratches: Vec<Scratch<T>> = (0..stripes).map(|_| pool.take()).collect();
-    let mut written = vec![0; stripes];
-    let mut done = vec![false; stripes];
-    let classifier: &Classifier<T> = &splitters.classifier;
-    let classified = panic::catch_unwind(AssertUnwindSafe(|| {
-        let jobs = scratches.iter_mut().zip(&mut written).zip(&mut done);
-        tasks::for_each(
-            jobs.enumerate().collect(),
-            |(i, ((scratch, written), done))| {
-                let start = i * stripe_len;
-                let stripe = stripe_len.min(len - start);
-                scratch.prepare(num_buckets, stripe);
-                // SAFETY: stripes are disjoint parts of `data`, each
-                // initialized; this task is the only one touching stripe `i`
-                // and `scratch`.
-                *written = unsafe {
-                    local::classify(
-                        data.get().add(start),
-                        stripe,
-                        classifier,
-                        &mut |a, b| compare(a, b),
-                        scratch,
-                    )
-                };
-                *done = true;
-            },
+    // SAFETY: `data[..len]` is the initialized rest of `v`, and only this
+    // call touches it.
+    let written = unsafe {
+        classify_stripes(
+            data,
+            len,
+            stripe_len,
+            splitters.classifier(),
+            compare,
+            &mut scratches,
         )
-    }));
-    if let Err(payload) = classified {
-        // `tasks::for_each` has returned, so no task touches the stripes
-        // now.
-        for i in (0..stripes).filter(|&i| done[i]) {
-            // SAFETY: stripe `i` finished local classification, so it and
-            // its scratch are in the state `restore_stripe` expects.
-            unsafe {
-                restore_stripe(
-                    data.get().add(i * stripe_len),
-                    written[i],
-                    &mut scratches[i],
-                )
-            };
-        }
-        // The splitter guard puts the splitters back while unwinding.
-        panic::resume_unwind(payload);
-    }
+    };
 
     // Phases 3-6 never call the comparator and must not unwind.
     let bomb = AbortOnUnwind;
 
     // Phase 3: bucket sizes, the global block ids, and compacted areas.
-    let mut bucket_starts = vec![0; num_buckets + 1];
+    let mut sizes = vec![0; num_buckets];
     for scratch in &scratches {
-        for (b, &size) in scratch.bucket_sizes.iter().enumerate() {
-            bucket_starts[b + 1] += size;
+        for (total, &size) in sizes.iter_mut().zip(&scratch.bucket_sizes) {
+            *total += size;
         }
     }
-    for b in 0..num_buckets {
-        bucket_starts[b + 1] += bucket_starts[b];
-    }
-    assert_eq!(bucket_starts[num_buckets], len);
+    let bucket_starts = inplace::bucket_starts(&sizes, len);
 
     let mut ids = vec![0u16; len / bs];
     for (i, scratch) in scratches.iter().enumerate() {
@@ -320,17 +277,9 @@ where
     unsafe { cleanup::cleanup(data, &placed, overflow, &buffers, &fills) };
 
     // Phase 6: splitters back between the buckets.
-    let classifier = splitters.into_inner();
-    // SAFETY: `data` is fully partitioned and `v[..m]` is the splitters' hole.
-    unsafe {
-        reinsert_splitters(
-            base,
-            m,
-            &bucket_starts,
-            classifier.into_sorted_splitters(),
-            layout,
-        )
-    };
+    // SAFETY: `data` is fully partitioned, with bucket sizes from
+    // `bucket_starts`.
+    unsafe { splitters.reinsert(&bucket_starts) };
     bomb.defuse();
 
     // The buffers are empty again; keep them for the next step.
@@ -341,6 +290,79 @@ where
         layout,
         bucket_starts,
     }
+}
+
+/// Phase 2: local classification of each stripe of `data[..len]` (all
+/// `stripe_len` long but the last), in parallel, one task and scratch per
+/// stripe. Returns `written` for each stripe (see `local::classify`).
+///
+/// If the comparator panics, every stripe is restored to a permutation of
+/// its contents before the panic resumes: a stripe whose own task panicked
+/// restores itself, finished stripes are restored here
+/// ([`restore_stripe`]), and unstarted ones were never touched.
+///
+/// # Safety
+///
+/// `data[..len]` must be initialized and not accessed by anything else
+/// during the call. `scratches` must have one scratch per stripe, with empty
+/// buffers.
+unsafe fn classify_stripes<T, F>(
+    data: SendPtr<T>,
+    len: usize,
+    stripe_len: usize,
+    classifier: &Classifier<T>,
+    compare: &F,
+    scratches: &mut [Scratch<T>],
+) -> Vec<usize>
+where
+    T: Send + Sync,
+    F: Fn(&T, &T) -> Ordering + Sync,
+{
+    let stripes = scratches.len();
+    let num_buckets = classifier.layout().num_buckets();
+    let mut written = vec![0; stripes];
+    let mut done = vec![false; stripes];
+    let classified = panic::catch_unwind(AssertUnwindSafe(|| {
+        let jobs = scratches.iter_mut().zip(&mut written).zip(&mut done);
+        tasks::for_each(
+            jobs.enumerate().collect(),
+            |(i, ((scratch, written), done))| {
+                let start = i * stripe_len;
+                let stripe = stripe_len.min(len - start);
+                scratch.prepare(num_buckets, stripe);
+                // SAFETY: stripes are disjoint parts of `data`, each
+                // initialized; this task is the only one touching stripe `i`
+                // and `scratch`.
+                *written = unsafe {
+                    local::classify(
+                        data.get().add(start),
+                        stripe,
+                        classifier,
+                        &mut |a, b| compare(a, b),
+                        scratch,
+                    )
+                };
+                *done = true;
+            },
+        )
+    }));
+    if let Err(payload) = classified {
+        // `tasks::for_each` has returned, so no task touches the stripes
+        // now.
+        for i in (0..stripes).filter(|&i| done[i]) {
+            // SAFETY: stripe `i` finished local classification, so it and
+            // its scratch are in the state `restore_stripe` expects.
+            unsafe {
+                restore_stripe(
+                    data.get().add(i * stripe_len),
+                    written[i],
+                    &mut scratches[i],
+                )
+            };
+        }
+        panic::resume_unwind(payload);
+    }
+    written
 }
 
 /// Within each bucket's area, moves the full blocks to the front, so that

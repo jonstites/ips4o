@@ -1,4 +1,5 @@
-//! Phases 4 and 5: cleanup and splitter reinsertion.
+//! Phases 4 and 5 (5 and 6 of the parallel sort): cleanup and splitter
+//! reinsertion.
 //!
 //! Cleanup completes each bucket `[start, end)`. After block permutation, a
 //! bucket looks like this (`|` marks block boundaries, `B` the block size):

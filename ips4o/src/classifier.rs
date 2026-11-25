@@ -119,6 +119,10 @@ impl<T> Classifier<T> {
         Classifier { tree, layout }
     }
 
+    pub(crate) fn layout(&self) -> BucketLayout {
+        self.layout
+    }
+
     /// The splitter with 1-based sorted `rank`.
     pub(crate) fn splitter(&self, rank: usize) -> &T {
         &self.tree[node_of_rank(rank, self.layout.log_buckets) - 1]

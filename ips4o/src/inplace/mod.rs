@@ -189,23 +189,9 @@ where
     let n = v.len();
     // From here on, all access goes through `base`, until we return.
     let base = v.as_mut_ptr();
-
-    // Move the splitters out. Nothing here calls user code; the bomb turns
-    // an internal panic into an abort before the guard exists.
-    let bomb = AbortOnUnwind;
-    let mut sorted = Vec::with_capacity(m);
-    // SAFETY: `v[..m]` holds `m` initialized elements, and `sorted` has room
-    // for `m`. Ownership moves to `sorted`; `v[..m]` counts as uninitialized
-    // until the splitters are put back, by reinsertion or by the guard.
-    unsafe {
-        ptr::copy_nonoverlapping(base, sorted.as_mut_ptr(), m);
-        sorted.set_len(m);
-    }
-    let splitters = SplitterGuard {
-        classifier: ManuallyDrop::new(Classifier::new(sorted, layout.has_equal_buckets())),
-        slots: base,
-    };
-    bomb.defuse();
+    // SAFETY: `select_splitters` put the sorted splitters in `v[..m]`, and
+    // nothing touches `v[..m]` until the guard is consumed or dropped.
+    let splitters = unsafe { SplitterGuard::take(base, layout) };
 
     // Phase 2: local classification (calls the comparator; has its own guard).
     // SAFETY: `m <= n`, so `data[..len]` is the initialized rest of `v`.
@@ -213,16 +199,11 @@ where
     let len = n - m;
     scratch.prepare(layout.num_buckets(), len);
     // SAFETY: as above; `scratch` was just prepared and its buffers are empty.
-    let written = unsafe { local::classify(data, len, &splitters.classifier, compare, scratch) };
+    let written = unsafe { local::classify(data, len, splitters.classifier(), compare, scratch) };
 
     // Phases 3-5 never call the comparator and must not unwind.
     let bomb = AbortOnUnwind;
-    let mut bucket_starts = Vec::with_capacity(layout.num_buckets() + 1);
-    bucket_starts.push(0);
-    for &size in &scratch.bucket_sizes {
-        bucket_starts.push(bucket_starts[bucket_starts.len() - 1] + size);
-    }
-    assert_eq!(bucket_starts[layout.num_buckets()], len);
+    let bucket_starts = bucket_starts(&scratch.bucket_sizes, len);
 
     // Full blocks fill `data[..written]`, so each area holds its full blocks
     // at the front.
@@ -254,18 +235,9 @@ where
     let placed = permutation.finish();
     // SAFETY: the state block permutation leaves, with `scratch`'s buffers.
     unsafe { cleanup::cleanup(data, &placed, scratch) };
-    let classifier = splitters.into_inner();
-    // SAFETY: `data` is fully partitioned and `v[..m]` is the hole left by
-    // the splitters.
-    unsafe {
-        cleanup::reinsert_splitters(
-            base,
-            m,
-            &bucket_starts,
-            classifier.into_sorted_splitters(),
-            layout,
-        )
-    };
+    // SAFETY: `data` is fully partitioned, with bucket sizes from
+    // `bucket_starts`.
+    unsafe { splitters.reinsert(&bucket_starts) };
     bomb.defuse();
 
     Partition {
@@ -274,27 +246,95 @@ where
     }
 }
 
-/// Owns the splitters while they are out of the slice. If dropped (that is,
-/// if the comparator panics during local classification), it writes them
-/// back into the slots they came from.
+/// Prefix sums of the bucket sizes, which must add up to `len`: bucket `b`
+/// covers `[starts[b], starts[b + 1])` of the partitioned data (before the
+/// splitters go back in).
+pub(crate) fn bucket_starts(sizes: &[usize], len: usize) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(sizes.len() + 1);
+    let mut total = 0;
+    starts.push(0);
+    for &size in sizes {
+        total += size;
+        starts.push(total);
+    }
+    assert_eq!(total, len, "bucket sizes don't add up");
+    starts
+}
+
+/// Owns the splitters while they are out of the slice: phases 1 to 5 of a
+/// partitioning step. If dropped (that is, if the comparator panics during
+/// local classification), it writes them back into the slots they came
+/// from; on success, [`SplitterGuard::reinsert`] puts them between the
+/// buckets instead.
 pub(crate) struct SplitterGuard<T> {
-    pub(crate) classifier: ManuallyDrop<Classifier<T>>,
+    classifier: ManuallyDrop<Classifier<T>>,
     /// The `m` uninitialized slots at the front of the slice.
-    pub(crate) slots: *mut T,
+    slots: *mut T,
 }
 
 impl<T> SplitterGuard<T> {
-    /// Disarms the guard, handing over the classifier.
-    pub(crate) fn into_inner(self) -> Classifier<T> {
+    /// Moves the `m = layout.num_splitters()` splitters out of `base[..m]`
+    /// into a classifier. `base[..m]` is uninitialized until the guard is
+    /// consumed or dropped.
+    ///
+    /// # Safety
+    ///
+    /// `base[..m]` must hold the splitters in sorted order, be valid for
+    /// reads and writes, and not be accessed by anything else until the
+    /// guard is consumed or dropped.
+    pub(crate) unsafe fn take(base: *mut T, layout: BucketLayout) -> Self {
+        let m = layout.num_splitters();
+        let mut sorted = Vec::with_capacity(m);
+        // Nothing here calls user code; the bomb turns an internal panic
+        // into an abort while the splitters exist only in `sorted`.
+        let bomb = AbortOnUnwind;
+        // SAFETY: `base[..m]` holds `m` initialized elements, and `sorted`
+        // has room for `m`. Ownership moves to `sorted`; `base[..m]` counts
+        // as uninitialized from here on.
+        unsafe {
+            ptr::copy_nonoverlapping(base, sorted.as_mut_ptr(), m);
+            sorted.set_len(m);
+        }
+        let guard = SplitterGuard {
+            classifier: ManuallyDrop::new(Classifier::new(sorted, layout.has_equal_buckets())),
+            slots: base,
+        };
+        bomb.defuse();
+        guard
+    }
+
+    pub(crate) fn classifier(&self) -> &Classifier<T> {
+        &self.classifier
+    }
+
+    /// Disarms the guard and puts the splitters back, each right after the
+    /// bucket [`BucketLayout::splitter_after`] names.
+    ///
+    /// # Safety
+    ///
+    /// The `m` slots must be followed by the fully partitioned data, with
+    /// bucket sizes from `bucket_starts`.
+    pub(crate) unsafe fn reinsert(self, bucket_starts: &[usize]) {
         let mut this = ManuallyDrop::new(self);
         // SAFETY: `this` is never dropped, so the classifier is taken once.
-        unsafe { ManuallyDrop::take(&mut this.classifier) }
+        let classifier = unsafe { ManuallyDrop::take(&mut this.classifier) };
+        let layout = classifier.layout();
+        // SAFETY: per the contract, and the slots are the splitters' hole.
+        unsafe {
+            cleanup::reinsert_splitters(
+                this.slots,
+                layout.num_splitters(),
+                bucket_starts,
+                classifier.into_sorted_splitters(),
+                layout,
+            )
+        };
     }
 }
 
 impl<T> Drop for SplitterGuard<T> {
     fn drop(&mut self) {
-        // SAFETY: drop runs once, and `into_inner` forgets `self`, so this is
+        // SAFETY: drop runs once, and `reinsert` forgets `self`, so this is
         // the only take.
         let classifier = unsafe { ManuallyDrop::take(&mut self.classifier) };
         for (i, splitter) in classifier.into_sorted_splitters().into_iter().enumerate() {
