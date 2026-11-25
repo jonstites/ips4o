@@ -4,7 +4,6 @@
 use std::cmp::Ordering;
 use std::mem;
 
-use crate::classifier::select_splitters;
 use crate::config::{Config, base_case_size, block_size};
 use crate::partition::permute::Placed;
 use crate::partition::permute::{BlockPermutation, LocalPointers};
@@ -112,22 +111,15 @@ where
     F: FnMut(&T, &T) -> Ordering,
     C: Config,
 {
-    // Phase 1: choose splitters (only swaps, so panics are harmless).
-    let layout = select_splitters::<T, F, C>(v, compare, rng);
-    let m = layout.num_splitters();
-    let n = v.len();
-    // From here on, all access goes through `base`, until we return.
-    let base = v.as_mut_ptr();
-    // SAFETY: `select_splitters` put the sorted splitters in `v[..m]`, and
-    // nothing touches `v[..m]` until the guard is consumed or dropped.
-    let splitters = unsafe { SplitterGuard::take(base, layout) };
+    // Phase 1: splitters (only swaps, so panics are harmless). From here on,
+    // `v` is only reachable through `splitters` and `data[..len]`.
+    let (splitters, data, len) = SplitterGuard::select::<F, C>(v, compare, rng);
+    let layout = splitters.classifier().layout();
 
     // Phase 2: local classification (calls the comparator; has its own guard).
-    // SAFETY: `m <= n`, so `data[..len]` is the initialized rest of `v`.
-    let data = unsafe { base.add(m) };
-    let len = n - m;
     scratch.prepare(layout.num_buckets(), len);
-    // SAFETY: as above; `scratch` was just prepared and its buffers are empty.
+    // SAFETY: `data[..len]` is the initialized rest of `v`, only reachable
+    // here; `scratch` was just prepared and its buffers are empty.
     let written = unsafe { local::classify(data, len, splitters.classifier(), compare, scratch) };
 
     // Phases 3-6 never call the comparator and must not unwind.
@@ -183,24 +175,15 @@ where
 /// The state that block permutation returns (`placed`), for `data` and
 /// `scratch`'s overflow block, with `scratch`'s buffers holding the rest.
 unsafe fn cleanup<T>(data: *mut T, placed: &Placed<'_>, scratch: &mut Scratch<T>) {
-    let bs = scratch.block_size;
-    let buffers = scratch.buffers_ptr();
     let overflow = scratch.overflow_ptr();
+    let mut buffers = scratch.buffers();
     for b in 0..placed.buckets.num_buckets() {
         // Pointer arithmetic only: an empty spill may lie past the end.
         let spill = data.wrapping_add(placed.spill(b).start);
-        let fill = mem::take(&mut scratch.buffer_fill[b]);
+        let buffer = buffers.take(b);
         // SAFETY: buckets before `b` are done, so `b`'s head is empty; its
-        // spill (in later buckets' ranges) and its buffer (with `fill`
-        // elements) hold its remaining elements.
-        unsafe {
-            placed.fill_bucket(
-                data,
-                b,
-                spill,
-                overflow,
-                [(buffers.add(b * bs).cast_const(), fill)],
-            )
-        };
+        // spill (in later buckets' ranges) and its buffer hold its
+        // remaining elements.
+        unsafe { placed.fill_bucket(data, b, spill, overflow, [buffer]) };
     }
 }

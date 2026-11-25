@@ -4,10 +4,9 @@
 //!
 //! A step over `v` has six phases:
 //!
-//! 1. **Splitters** ([`crate::classifier::select_splitters`],
-//!    [`SplitterGuard::take`]). Sample, sort the sample, gather the
-//!    `m = 2^L - 1` splitters in `v[..m]`, and move them into the
-//!    classifier. `v[..m]` is now logically uninitialized; the step
+//! 1. **Splitters** ([`SplitterGuard::select`]). Sample, sort the sample,
+//!    gather the `m = 2^L - 1` splitters in `v[..m]`, and move them into
+//!    the classifier. `v[..m]` is now logically uninitialized; the step
 //!    partitions `data = v[m..]`.
 //! 2. **Local classification** ([`local`]). Stream through `data` (or each
 //!    stripe of it, in parallel), putting each element into its bucket's

@@ -1,43 +1,63 @@
 //! Phases 1 and 6: taking the splitters out of the slice, and putting them
 //! back between the buckets.
 
+use std::cmp::Ordering;
+use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ptr;
 
 use super::Buckets;
-use crate::classifier::{BucketLayout, Classifier};
-use crate::util::AbortOnUnwind;
+use crate::classifier::{BucketLayout, Classifier, select_splitters};
+use crate::config::Config;
+use crate::util::{AbortOnUnwind, Rng};
 
 /// Owns the splitters while they are out of the slice: phases 1 to 6 of a
 /// partitioning step. If dropped (that is, if the comparator panics during
 /// local classification), it writes them back into the slots they came
 /// from; on success, [`SplitterGuard::reinsert`] puts them between the
 /// buckets instead.
-pub(crate) struct SplitterGuard<T> {
+///
+/// The guard borrows the slice, so while it lives, the slice is only
+/// reachable through the guard and the data pointer [`SplitterGuard::select`]
+/// returned.
+pub(crate) struct SplitterGuard<'a, T> {
     classifier: ManuallyDrop<Classifier<T>>,
     /// The `m` uninitialized slots at the front of the slice.
     slots: *mut T,
+    slice: PhantomData<&'a mut [T]>,
 }
 
-impl<T> SplitterGuard<T> {
-    /// Moves the `m = layout.num_splitters()` splitters out of `base[..m]`
-    /// into a classifier. `base[..m]` is uninitialized until the guard is
-    /// consumed or dropped.
+impl<'a, T> SplitterGuard<'a, T> {
+    /// Phase 1: picks the splitters of `v` (see [`select_splitters`]) and
+    /// moves them out of `v[..m]` into a classifier, leaving `v[..m]`
+    /// uninitialized until the guard is consumed or dropped.
     ///
-    /// # Safety
+    /// Returns the guard, and the rest of the slice `v[m..]` as a pointer and
+    /// length: the data the step partitions. The pointer is valid for reads
+    /// and writes while the guard lives.
     ///
-    /// `base[..m]` must hold the splitters in sorted order, be valid for
-    /// reads and writes, and not be accessed by anything else until the
-    /// guard is consumed or dropped.
-    pub(crate) unsafe fn take(base: *mut T, layout: BucketLayout) -> Self {
+    /// Requires `v.len() > base_case_size::<T, C>()`.
+    pub(crate) fn select<F, C>(
+        v: &'a mut [T],
+        compare: &mut F,
+        rng: &mut Rng,
+    ) -> (Self, *mut T, usize)
+    where
+        F: FnMut(&T, &T) -> Ordering,
+        C: Config,
+    {
+        let layout = select_splitters::<T, F, C>(v, compare, rng);
         let m = layout.num_splitters();
+        let len = v.len() - m;
+        let base = v.as_mut_ptr();
         let mut sorted = Vec::with_capacity(m);
         // Nothing here calls user code; the bomb turns an internal panic
         // into an abort while the splitters exist only in `sorted`.
         let bomb = AbortOnUnwind;
-        // SAFETY: `base[..m]` holds `m` initialized elements, and `sorted`
-        // has room for `m`. Ownership moves to `sorted`; `base[..m]` counts
-        // as uninitialized from here on.
+        // SAFETY: `select_splitters` put the `m` sorted splitters in
+        // `v[..m]`, and `sorted` has room for `m`. Ownership moves to
+        // `sorted`; `v[..m]` counts as uninitialized from here on, and only
+        // the guard, which borrows `v`, touches it again.
         unsafe {
             ptr::copy_nonoverlapping(base, sorted.as_mut_ptr(), m);
             sorted.set_len(m);
@@ -45,22 +65,24 @@ impl<T> SplitterGuard<T> {
         let guard = SplitterGuard {
             classifier: ManuallyDrop::new(Classifier::new(sorted, layout.has_equal_buckets())),
             slots: base,
+            slice: PhantomData,
         };
         bomb.defuse();
-        guard
+        // SAFETY: `m <= v.len()`.
+        let data = unsafe { base.add(m) };
+        (guard, data, len)
     }
 
     pub(crate) fn classifier(&self) -> &Classifier<T> {
         &self.classifier
     }
 
-    /// Disarms the guard and puts the splitters back, each right after the
-    /// bucket [`BucketLayout::splitter_after`] names.
+    /// Phase 6: disarms the guard and puts the splitters back, each right
+    /// after the bucket [`BucketLayout::splitter_after`] names.
     ///
     /// # Safety
     ///
-    /// The `m` slots must be followed by the fully partitioned data, laid
-    /// out as `buckets` says.
+    /// The data must be fully partitioned, laid out as `buckets` says.
     pub(crate) unsafe fn reinsert(self, buckets: &Buckets) {
         let mut this = ManuallyDrop::new(self);
         // SAFETY: `this` is never dropped, so the classifier is taken once.
@@ -79,7 +101,7 @@ impl<T> SplitterGuard<T> {
     }
 }
 
-impl<T> Drop for SplitterGuard<T> {
+impl<T> Drop for SplitterGuard<'_, T> {
     fn drop(&mut self) {
         // SAFETY: drop runs once, and `reinsert` forgets `self`, so this is
         // the only take.

@@ -5,6 +5,7 @@ use std::mem;
 use std::ptr;
 
 use super::Scratch;
+use super::scratch::Buffers;
 use crate::classifier::Classifier;
 use crate::util::is_less;
 
@@ -53,16 +54,13 @@ where
     F: FnMut(&T, &T) -> Ordering,
 {
     let block_size = scratch.block_size;
-    let buffers = scratch.buffers_ptr();
+    let (buffers, block_ids) = scratch.buffers_and_block_ids();
     let mut state = Guard {
         data,
         buffers,
-        block_size,
-        fill: &mut scratch.buffer_fill,
         write: 0,
         read: 0,
     };
-    let block_ids = &mut scratch.block_ids;
     let mut is_less = is_less(compare);
 
     while state.read < len {
@@ -107,9 +105,7 @@ const BATCH: usize = 8;
 /// empties every buffer into the holes `[write, read)`.
 struct Guard<'a, T> {
     data: *mut T,
-    buffers: *mut T,
-    block_size: usize,
-    fill: &'a mut [usize],
+    buffers: Buffers<'a, T>,
     write: usize,
     read: usize,
 }
@@ -126,13 +122,10 @@ impl<T> Guard<'_, T> {
     /// `read < len`, and the element at `read` has not moved.
     #[inline(always)]
     unsafe fn place(&mut self, bucket: usize, block_ids: &mut [u16]) {
-        let block_size = self.block_size;
-        // Checked first: a bad `bucket` panics here, before the pointer
-        // arithmetic below could leave the buffers.
-        let full = self.fill[bucket] == block_size;
-        // SAFETY: `bucket < fill.len() = num_buckets` (just checked), so this
-        // is inside the buffers.
-        let buffer = unsafe { self.buffers.add(bucket * block_size) };
+        let block_size = self.buffers.block_size();
+        // Both of these panic on a bad `bucket`, before anything moves.
+        let full = self.buffers.fill[bucket] == block_size;
+        let buffer = self.buffers.buffer(bucket);
         if full {
             block_ids[self.write / block_size] = bucket as u16;
             // SAFETY: the holes `[write, read)` number as many as the
@@ -141,31 +134,21 @@ impl<T> Guard<'_, T> {
             // move into uninitialized slots.
             unsafe { ptr::copy_nonoverlapping(buffer, self.data.add(self.write), block_size) };
             self.write += block_size;
-            self.fill[bucket] = 0;
+            self.buffers.fill[bucket] = 0;
         }
-        let fill = self.fill[bucket];
+        let fill = self.buffers.fill[bucket];
         // SAFETY: the buffer has room (`fill < block_size`); the element
         // moves out of `data`, and `read += 1` turns its slot into a hole.
         unsafe { ptr::copy_nonoverlapping(self.data.add(self.read), buffer.add(fill), 1) };
-        self.fill[bucket] = fill + 1;
+        self.buffers.fill[bucket] = fill + 1;
         self.read += 1;
     }
 }
 
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
-        for (bucket, fill) in self.fill.iter_mut().enumerate() {
-            // SAFETY: the holes `[write, read)` number exactly as many as the
-            // buffered elements, so all buffers fit back in.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    self.buffers.add(bucket * self.block_size),
-                    self.data.add(self.write),
-                    *fill,
-                );
-            }
-            self.write += *fill;
-            *fill = 0;
-        }
+        // SAFETY: the holes `[write, read)` number exactly as many as the
+        // buffered elements, so all buffers fit back in.
+        unsafe { self.buffers.drain_into(self.data.add(self.write)) };
     }
 }
