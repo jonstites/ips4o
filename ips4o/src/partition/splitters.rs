@@ -11,11 +11,10 @@ use crate::classifier::{BucketLayout, Classifier, select_splitters};
 use crate::config::Config;
 use crate::util::{AbortOnUnwind, Rng};
 
-/// Owns the splitters while they are out of the slice: phases 1 to 6 of a
-/// partitioning step. If dropped (that is, if the comparator panics during
-/// local classification), it writes them back into the slots they came
-/// from; on success, [`SplitterGuard::reinsert`] puts them between the
-/// buckets instead.
+/// Owns the splitters during phases 1 and 2, while the comparator can still
+/// panic. If dropped, it writes them back into the slots they came from;
+/// once local classification succeeds, [`SplitterGuard::commit`] hands them
+/// off to phases 3–6 as a [`Splitters`].
 ///
 /// The guard borrows the slice, so while it lives, the slice is only
 /// reachable through the guard and the data pointer [`SplitterGuard::select`]
@@ -77,33 +76,25 @@ impl<'a, T> SplitterGuard<'a, T> {
         &self.classifier
     }
 
-    /// Phase 6: disarms the guard and puts the splitters back, each right
-    /// after the bucket [`BucketLayout::splitter_after`] names.
-    ///
-    /// # Safety
-    ///
-    /// The data must be fully partitioned, laid out as `buckets` says.
-    pub(crate) unsafe fn reinsert(self, buckets: &Buckets) {
+    /// Disarms the restore-on-drop guard and hands the splitters off to
+    /// phases 3–6. From here on, dropping the returned [`Splitters`] aborts
+    /// the process until [`Splitters::reinsert`] puts them back.
+    pub(crate) fn commit(self) -> Splitters<'a, T> {
         let mut this = ManuallyDrop::new(self);
         // SAFETY: `this` is never dropped, so the classifier is taken once.
         let classifier = unsafe { ManuallyDrop::take(&mut this.classifier) };
-        let layout = classifier.layout();
-        // SAFETY: per the contract, and the slots are the splitters' hole.
-        unsafe {
-            reinsert_splitters(
-                this.slots,
-                layout.num_splitters(),
-                buckets,
-                classifier.into_sorted_splitters(),
-                layout,
-            )
-        };
+        Splitters {
+            bomb: AbortOnUnwind,
+            classifier,
+            slots: this.slots,
+            slice: PhantomData,
+        }
     }
 }
 
 impl<T> Drop for SplitterGuard<'_, T> {
     fn drop(&mut self) {
-        // SAFETY: drop runs once, and `reinsert` forgets `self`, so this is
+        // SAFETY: drop runs once, and `commit` forgets `self`, so this is
         // the only take.
         let classifier = unsafe { ManuallyDrop::take(&mut self.classifier) };
         for (i, splitter) in classifier.into_sorted_splitters().into_iter().enumerate() {
@@ -111,6 +102,52 @@ impl<T> Drop for SplitterGuard<'_, T> {
             // those slots are uninitialized.
             unsafe { self.slots.add(i).write(splitter) };
         }
+    }
+}
+
+/// Holds the splitters during phases 3–6, after local classification has
+/// succeeded.
+///
+/// Unlike [`SplitterGuard`], dropping this aborts the process: phases 3–6
+/// never call user code and move elements in place, so an unwind means an
+/// internal invariant broke and restoring the splitters to `v[..m]` would
+/// overwrite half-moved data. [`Splitters::reinsert`] puts the splitters
+/// back between the buckets and disarms the abort.
+pub(crate) struct Splitters<'a, T> {
+    // First field: drops first on unwind, aborting before anything else
+    // touches half-moved state.
+    bomb: AbortOnUnwind,
+    classifier: Classifier<T>,
+    slots: *mut T,
+    slice: PhantomData<&'a mut [T]>,
+}
+
+impl<T> Splitters<'_, T> {
+    /// Phase 6: puts the splitters back, each right after the bucket
+    /// [`BucketLayout::splitter_after`] names, and disarms the abort.
+    ///
+    /// # Safety
+    ///
+    /// The data must be fully partitioned, laid out as `buckets` says.
+    pub(crate) unsafe fn reinsert(self, buckets: &Buckets) {
+        let Splitters {
+            bomb,
+            classifier,
+            slots,
+            slice: _,
+        } = self;
+        let layout = classifier.layout();
+        // SAFETY: per the contract, and the slots are the splitters' hole.
+        unsafe {
+            reinsert_splitters(
+                slots,
+                layout.num_splitters(),
+                buckets,
+                classifier.into_sorted_splitters(),
+                layout,
+            )
+        };
+        bomb.defuse();
     }
 }
 

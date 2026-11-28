@@ -9,7 +9,7 @@ use crate::config::{Config, base_case_size, block_size, depth_limit};
 use crate::partition::permute::Placed;
 use crate::partition::permute::{BlockPermutation, LocalPointers};
 use crate::partition::{Buckets, Partition, Scratch, SplitterGuard, local};
-use crate::util::{AbortOnUnwind, Rng, base_case_sort, is_less};
+use crate::util::{Rng, base_case_sort, is_less};
 
 /// Sorts `v` in place.
 pub(crate) fn sort<T, F, C>(v: &mut [T], compare: &mut F, seed: u64)
@@ -114,8 +114,8 @@ where
     // here; `scratch` was just prepared and its buffers are empty.
     let written = unsafe { local::classify(data, len, splitters.classifier(), compare, scratch) };
 
-    // Phases 3-6 never call the comparator and must not unwind.
-    let bomb = AbortOnUnwind;
+    // Phases 3-6 never call the comparator; any unwind from here aborts.
+    let splitters = splitters.commit();
 
     // Phase 3: bookkeeping. Full blocks fill `data[..written]`, so each
     // area's full blocks (those before `full_blocks`) are already at its
@@ -150,10 +150,9 @@ where
     // SAFETY: the state block permutation leaves, with `scratch`'s buffers.
     unsafe { cleanup(data, &placed, scratch) };
 
-    // Phase 6: splitters back between the buckets.
+    // Phase 6: splitters back between the buckets (also disarms abort).
     // SAFETY: `data` is fully partitioned, laid out as `buckets` says.
     unsafe { splitters.reinsert(&buckets) };
-    bomb.defuse();
 
     Partition { layout, buckets }
 }

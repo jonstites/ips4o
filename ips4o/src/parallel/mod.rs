@@ -51,7 +51,7 @@ use crate::config::{Config, base_case_size, block_size, depth_limit};
 use crate::partition::permute::{BlockPermutation, SharedPointers};
 use crate::partition::{Buckets, Partition, Scratch, SplitterGuard, compact_areas, local};
 use crate::sequential;
-use crate::util::{AbortOnUnwind, Rng};
+use crate::util::Rng;
 
 /// A raw pointer that may cross threads. Every use documents why the
 /// accesses from different threads don't conflict.
@@ -101,6 +101,10 @@ impl<T> ScratchPool<T> {
 
     /// Returns `scratch`, whose buffers must be empty.
     fn give(&self, scratch: Scratch<T>) {
+        debug_assert!(
+            scratch.buffer_fill.iter().all(|&fill| fill == 0),
+            "buffers not empty"
+        );
         self.free
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -328,8 +332,8 @@ where
         )
     };
 
-    // Phases 3-6 never call the comparator and must not unwind.
-    let bomb = AbortOnUnwind;
+    // Phases 3-6 never call the comparator; any unwind from here aborts.
+    let splitters = splitters.commit();
 
     // Phase 3: bucket sizes, the global block ids, and compacted areas.
     let mut sizes = vec![0; num_buckets];
@@ -374,24 +378,17 @@ where
     });
     let placed = permutation.finish();
 
-    // Phase 5: cleanup.
-    let buffers: Vec<SendPtr<T>> = scratches
-        .iter_mut()
-        .map(|s| SendPtr(s.buffers_ptr()))
-        .collect();
-    let fills: Vec<&[usize]> = scratches.iter().map(|s| &s.buffer_fill[..]).collect();
+    // Phase 5: cleanup (moves every buffered element out and marks the
+    // buffers empty).
+    let mut buffers: Vec<_> = scratches.iter_mut().map(Scratch::buffers).collect();
     // SAFETY: the state block permutation leaves, with every stripe's buffers.
-    unsafe { cleanup::cleanup(data, &placed, overflow, &buffers, &fills) };
+    unsafe { cleanup::cleanup(data, &placed, overflow, &mut buffers) };
 
-    // Phase 6: splitters back between the buckets.
+    // Phase 6: splitters back between the buckets (also disarms abort).
     // SAFETY: `data` is fully partitioned, laid out as `buckets` says.
     unsafe { splitters.reinsert(&buckets) };
-    bomb.defuse();
 
-    // Cleanup moved every buffered element out (reading the fills, not
-    // resetting them); keep the empty buffers for the next step.
-    for mut scratch in scratches {
-        scratch.buffer_fill.fill(0);
+    for scratch in scratches {
         pool.give(scratch);
     }
     Partition { layout, buckets }

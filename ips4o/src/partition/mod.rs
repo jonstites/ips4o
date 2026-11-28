@@ -20,8 +20,19 @@
 //!    block-aligned area of its bucket.
 //! 5. **Cleanup** ([`cleanup`]). Fix the unaligned edges of each bucket and
 //!    empty the buffers into the remaining gaps.
-//! 6. **Splitter reinsertion** ([`SplitterGuard::reinsert`]). Close the `m`
-//!    holes at the front, putting each splitter after its bucket.
+//! 6. **Splitter reinsertion** ([`splitters::Splitters::reinsert`]). Close the
+//!    `m` holes at the front, putting each splitter after its bucket.
+//!
+//! # Coordinates
+//!
+//! Each phase works in one of four index spaces:
+//! - **Bucket ids**: `0..num_buckets`.
+//! - **`data` offsets**: element indices in `data = v[m..]` (`Buckets::range`,
+//!   `Placed::spill`, `Holes`).
+//! - **Block indices**: `data` offsets divided by `block_size`
+//!   (`Buckets::area`, `Placed::write`, `block_ids`, `filled`).
+//! - **`v` offsets**: final element indices in `v` after splitters go back in
+//!   (`Partition::bucket_ranges` / `buckets_to_sort`).
 //!
 //! # Safety model
 //!
@@ -33,10 +44,12 @@
 //! - In phase 2, guards restore the slice if the comparator panics: buffer
 //!   contents go back into the holes, and the splitters back to `v[..m]`.
 //!
-//! Phases 3–6 only copy memory. Because bucket ids were recorded in phase 2,
-//! they never consult the comparator, and the counting arguments that keep
-//! them in bounds hold whatever it returned. They run under
-//! [`AbortOnUnwind`](crate::util::AbortOnUnwind), so an internal bug aborts
+//! After phase 2, [`SplitterGuard::commit`] replaces the restore guard with
+//! [`splitters::Splitters`], which owns an
+//! [`AbortOnUnwind`](crate::util::AbortOnUnwind). Phases 3–6 only copy memory:
+//! because bucket ids were recorded in phase 2, they never consult the
+//! comparator, and the counting arguments that keep them in bounds hold
+//! whatever it returned. If an internal bug panics anyway, `Splitters` aborts
 //! the process instead of unwinding past half-moved data.
 
 mod buckets;
@@ -50,8 +63,12 @@ use std::ops::Range;
 
 use crate::classifier::BucketLayout;
 
-pub(crate) use buckets::{Buckets, compact_areas};
-pub(crate) use scratch::{Scratch, uninit_vec};
+pub(crate) use buckets::Buckets;
+#[cfg(feature = "parallel")]
+pub(crate) use buckets::compact_areas;
+pub(crate) use scratch::Scratch;
+#[cfg(feature = "parallel")]
+pub(crate) use scratch::{Buffers, uninit_vec};
 pub(crate) use splitters::SplitterGuard;
 
 /// The result of one partitioning step.

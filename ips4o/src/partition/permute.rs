@@ -46,11 +46,14 @@
 //! the slot is unprocessed, and placed slots are never read again.
 
 use std::cell::Cell;
+#[cfg(feature = "parallel")]
 use std::hint;
 use std::mem::MaybeUninit;
 use std::ptr;
+#[cfg(feature = "parallel")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use super::Buckets;
 
@@ -84,6 +87,7 @@ pub(crate) trait BucketPointers {
 }
 
 /// Bucket pointers for concurrent tasks (see the module docs).
+#[cfg(feature = "parallel")]
 pub(crate) struct SharedPointers {
     /// `write << 32 | read`.
     packed: AtomicU64,
@@ -91,6 +95,7 @@ pub(crate) struct SharedPointers {
     readers: AtomicUsize,
 }
 
+#[cfg(feature = "parallel")]
 impl BucketPointers for SharedPointers {
     fn new(write: usize, read: usize) -> Self {
         SharedPointers {
@@ -229,7 +234,7 @@ impl<'a, 'i, T, P: BucketPointers> BlockPermutation<'a, 'i, T, P> {
         overflow: *mut T,
     ) -> Self {
         assert!(
-            buckets.total_len() / buckets.block_size() < u32::MAX as usize,
+            buckets.total_len().div_ceil(buckets.block_size()) <= u32::MAX as usize,
             "too many blocks for 32-bit bucket pointers"
         );
         let pointers = (0..buckets.num_buckets())

@@ -16,20 +16,17 @@ use std::ptr;
 
 use super::{SendPtr, tasks};
 use crate::partition::permute::Placed;
-use crate::partition::uninit_vec;
+use crate::partition::{Buffers, uninit_vec};
 
 /// # Safety
 ///
 /// The state block permutation returns (`placed`), for `data` and
-/// `overflow`, with `buffers[s]`/`fills[s]` the buffers of stripe `s`
-/// (bucket `b`'s buffer at `buffers[s] + b * B`, holding `fills[s][b]`
-/// elements).
+/// `overflow`, with `buffers` holding every stripe's bucket buffers.
 pub(super) unsafe fn cleanup<T: Send>(
     data: SendPtr<T>,
     placed: &Placed<'_>,
     overflow: SendPtr<T>,
-    buffers: &[SendPtr<T>],
-    fills: &[&[usize]],
+    buffers: &mut [Buffers<'_, T>],
 ) {
     let bs = placed.buckets.block_size();
     let num_buckets = placed.buckets.num_buckets();
@@ -57,6 +54,7 @@ pub(super) unsafe fn cleanup<T: Send>(
 
     // Pass 2: fill every bucket's holes.
     let spills = SendPtr(spills.as_mut_ptr().cast::<T>());
+    let stripe_buffers: &[Buffers<'_, T>] = &*buffers;
     tasks::for_each((0..num_buckets).collect(), |b| {
         // SAFETY: every head is empty after pass 1. The spill slot, the
         // overflow block and the stripes' buffers hold this bucket's
@@ -68,11 +66,11 @@ pub(super) unsafe fn cleanup<T: Send>(
                 b,
                 spills.get().add(b * bs),
                 overflow.get(),
-                buffers
-                    .iter()
-                    .zip(fills)
-                    .map(|(buffer, fill)| (buffer.get().add(b * bs).cast_const(), fill[b])),
+                stripe_buffers.iter().map(|stripe| stripe.peek(b)),
             )
         };
     });
+    for stripe in buffers {
+        stripe.mark_empty();
+    }
 }

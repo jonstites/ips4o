@@ -8,9 +8,11 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use crate::config::{Config, DefaultConfig, base_case_size, block_size};
+#[cfg(feature = "parallel")]
+use crate::parallel;
 use crate::test_util::*;
 use crate::util::Rng;
-use crate::{parallel, partition, reference, sequential};
+use crate::{partition, reference, sequential};
 
 /// A sort implementation under test. Comparators are `Fn + Sync` and
 /// elements `Send + Sync`, so the same tests drive the parallel sort.
@@ -61,7 +63,9 @@ impl Sorter for Sequential {
 
 /// The parallel sort on a 4-thread pool, so several stripes really run at
 /// once (the tiny configs make even small inputs partition in parallel).
+#[cfg(feature = "parallel")]
 struct Parallel;
+#[cfg(feature = "parallel")]
 impl Sorter for Parallel {
     const KEEPS_ELEMENTS_ON_PANIC: bool = true;
 
@@ -91,6 +95,7 @@ impl Sorter for Parallel {
 
 /// Runs `op` with 4 threads available to the parallel sort. Under Miri, the
 /// parallel sort uses scoped threads instead of rayon, always 4 of them.
+#[cfg(feature = "parallel")]
 fn on_four_threads<R: Send>(op: impl FnOnce() -> R + Send) -> R {
     #[cfg(not(miri))]
     {
@@ -306,6 +311,7 @@ fn sequential_partition_matches_reference<C: Config>() {
 }
 
 /// The parallel step, with 2 to 5 stripes (as many as the input allows).
+#[cfg(feature = "parallel")]
 fn parallel_partition_matches_reference<C: Config>() {
     for stripes in 2..=5 {
         same_partition_as_reference::<Parallel, C>(|v, rng| {
@@ -343,6 +349,7 @@ macro_rules! suite {
                 #[test] fn same_partition_as_reference() { sequential_partition_matches_reference::<$config>() }
             })*
         }
+        #[cfg(feature = "parallel")]
         mod parallel_sort {
             use super::*;
             $(mod $module {
@@ -366,7 +373,8 @@ suite! {
 }
 
 macro_rules! per_impl {
-    ($($name:ident => $sorter:ty,)*) => {$(
+    ($($(#[$meta:meta])* $name:ident => $sorter:ty,)*) => {$(
+        $(#[$meta])*
         mod $name {
             use super::*;
             #[test]
@@ -384,6 +392,7 @@ macro_rules! per_impl {
 per_impl! {
     reference_only => Reference,
     sequential_only => Sequential,
+    #[cfg(feature = "parallel")]
     parallel_only => Parallel,
 }
 
@@ -394,6 +403,7 @@ fn sequential_presorted_linear() {
     presorted_input_is_linear::<Sequential>();
 }
 
+#[cfg(feature = "parallel")]
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn parallel_presorted_linear() {
@@ -403,6 +413,7 @@ fn parallel_presorted_linear() {
 /// The parallel presorted check, with tasks spanning several pieces (tiny
 /// stripes, so all 4 threads get a task): presorted input comes out sorted,
 /// and a single out-of-order pair is found wherever it falls.
+#[cfg(feature = "parallel")]
 #[test]
 #[cfg_attr(miri, ignore = "safe code: nothing for Miri to check")]
 fn parallel_presorted_check() {
@@ -451,6 +462,7 @@ fn public_api() {
     assert!(v.windows(2).all(|w| w[0].abs() <= w[1].abs()));
 }
 
+#[cfg(feature = "parallel")]
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn public_parallel_api() {

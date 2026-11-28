@@ -55,13 +55,6 @@ impl<T> Scratch<T> {
         self.block_ids.resize(len / self.block_size, 0);
     }
 
-    /// Start of bucket `0`'s buffer; bucket `b`'s starts `b * block_size`
-    /// elements later. For code that can't hold a [`Buffers`] (it borrows
-    /// `buffer_fill` mutably).
-    pub(crate) fn buffers_ptr(&mut self) -> *mut T {
-        self.buffers.as_mut_ptr().cast()
-    }
-
     /// The bucket buffers, sized by the last [`Scratch::prepare`].
     pub(crate) fn buffers(&mut self) -> Buffers<'_, T> {
         self.buffers_and_block_ids().0
@@ -96,6 +89,12 @@ pub(crate) struct Buffers<'a, T> {
     pub(crate) fill: &'a mut [usize],
 }
 
+// SAFETY: `&Buffers` has no interior mutability and only hands out raw
+// pointers + counts; moving `T`s out through those pointers requires `unsafe`
+// and disjoint bucket indices across threads (hence `T: Send`).
+#[cfg(feature = "parallel")]
+unsafe impl<T: Send> Sync for Buffers<'_, T> {}
+
 impl<T> Buffers<'_, T> {
     /// Elements per buffer (and per block).
     #[inline(always)]
@@ -113,6 +112,21 @@ impl<T> Buffers<'_, T> {
         assert!(b < self.fill.len(), "no bucket {b}");
         // SAFETY: there is one buffer per bucket, back to back.
         unsafe { self.ptr.add(b * self.block_size) }
+    }
+
+    /// Bucket `b`'s buffer and how many elements it holds, without clearing
+    /// `fill[b]`. Used by parallel cleanup, where threads read disjoint
+    /// buckets from every stripe before [`Buffers::mark_empty`] clears them.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn peek(&self, b: usize) -> (*const T, usize) {
+        (self.buffer(b).cast_const(), self.fill[b])
+    }
+
+    /// Marks every buffer empty after its elements have been moved out via
+    /// [`Buffers::peek`].
+    #[cfg(feature = "parallel")]
+    pub(crate) fn mark_empty(&mut self) {
+        self.fill.fill(0);
     }
 
     /// Bucket `b`'s buffer and how many elements it holds, marking it empty:

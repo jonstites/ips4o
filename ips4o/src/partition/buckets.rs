@@ -3,6 +3,7 @@
 //! ([`compact_areas`]).
 
 use std::ops::Range;
+#[cfg(feature = "parallel")]
 use std::ptr;
 
 /// The final ranges of one step's buckets within the partitioned data
@@ -79,6 +80,7 @@ impl Buckets {
 /// `data[..buckets.total_len()]` must be valid for reads and writes, hold a
 /// full block wherever `full` says so, with its bucket in `ids` (by block
 /// position), and be uninitialized everywhere else.
+#[cfg(feature = "parallel")]
 pub(crate) unsafe fn compact_areas<T>(
     data: *mut T,
     buckets: &Buckets,
