@@ -39,7 +39,7 @@
 mod cleanup;
 mod tasks;
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::marker::PhantomData;
 use std::mem;
 use std::panic::{self, AssertUnwindSafe};
@@ -281,6 +281,10 @@ where
             consumed = range.end;
             buckets.push((bucket, rng.next_u64()));
         }
+
+        // Largest buckets first (LPT) so big buckets start early instead of
+        // straggling at the tail.
+        buckets.sort_unstable_by_key(|(bucket, _)| Reverse(bucket.len()));
 
         tasks::for_each(buckets, |(bucket, seed)| {
             self.sort(bucket, seed, depth_limit - 1)
