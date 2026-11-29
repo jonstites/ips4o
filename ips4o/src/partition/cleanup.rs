@@ -11,10 +11,14 @@
 //!
 //! - The **head** `[start, area)` lies in the previous area, which may have
 //!   *spilled* its last block into it.
-//! - The **spill** is the part of this bucket's last block past `end`. It
-//!   is shorter than the head: the bucket has at most `size / B` blocks, so
-//!   `blocks_end - area <= size`, that is, `blocks_end - end <= area - start`.
-//! - The **tail** `[blocks_end, end)` is empty.
+//! - The **spill** is the part of this bucket's last block past `end` (when
+//!   `blocks_end > end`). It is shorter than the head: the bucket has at most
+//!   `size / B` blocks, so `blocks_end - area <= size`, that is,
+//!   `blocks_end - end <= area - start`.
+//! - The **tail** `[blocks_end, end)` is empty (when `blocks_end < end`).
+//!   A bucket has either a tail or a spill, never both; a tiny bucket wholly
+//!   inside one block has `end < area` (so `blocks_end == area > end`), making
+//!   the head cover the whole bucket and both the tail and spill empty.
 //!
 //! The head and tail are filled from the spill, the overflow block (if this
 //! bucket owns it), and the bucket's buffers ([`Placed::fill_bucket`]).
@@ -64,7 +68,9 @@ impl Placed<'_> {
     /// `data` and `overflow` must be in the state the block permutation
     /// that returned `self` left them in, and bucket `b`'s head must be
     /// empty. `spill` and `buffers` must hold bucket `b`'s remaining
-    /// elements, outside its holes, and are moved from.
+    /// elements, outside its holes, and are moved from. `spill` is ignored
+    /// (and need not be valid to dereference) when `self.spill(b).is_empty()`,
+    /// and `overflow` is ignored when `self.overflow_bucket != Some(b)`.
     pub(crate) unsafe fn fill_bucket<T>(
         &self,
         data: *mut T,

@@ -5,8 +5,9 @@
 //! blocks that begin inside the bucket's final range. Each area has room
 //! for all of its bucket's blocks.
 //!
-//! Each bucket has two block pointers into its area, packed into one
-//! `AtomicU64` (`write` in the high half, `read` in the low half):
+//! Each bucket has two block pointers into its area (plain `Cell`s for a
+//! lone sequential task, or packed into one `AtomicU64` with a reader count
+//! for concurrent tasks):
 //!
 //! - blocks below `write` are placed;
 //! - blocks in `[write, read)` are unprocessed (some bucket's full block,
@@ -39,8 +40,10 @@
 //!   zero. The reader it waits for is already copying, so it finishes
 //!   without waiting on anything.
 //!
-//! All atomics use `SeqCst`. They are touched once per block, not per
-//! element, and a lone task never contends, so their cost doesn't matter.
+//! In `SharedPointers`, all atomics use `SeqCst`. They are touched once per
+//! block, not per element, so the ordering cost doesn't matter next to moving
+//! blocks across threads (the lone sequential task uses [`LocalPointers`]
+//! instead).
 //!
 //! Block ids are only read here, never written: a slot's id is read while
 //! the slot is unprocessed, and placed slots are never read again.
@@ -69,8 +72,8 @@ pub(crate) struct Placed<'a> {
 }
 
 /// A bucket's two block pointers, with the operations block permutation
-/// needs. [`SharedPointers`] lets several tasks run at once;
-/// [`LocalPointers`] is for a lone task, without atomics.
+/// needs. `SharedPointers` lets several tasks run at once; [`LocalPointers`]
+/// is for a lone task, without atomics.
 pub(crate) trait BucketPointers {
     fn new(write: usize, read: usize) -> Self;
     /// Claims the last unprocessed block, if any, and registers as a reader.

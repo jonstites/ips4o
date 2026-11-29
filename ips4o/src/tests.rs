@@ -94,7 +94,8 @@ impl Sorter for Parallel {
 }
 
 /// Runs `op` with 4 threads available to the parallel sort. Under Miri, the
-/// parallel sort uses scoped threads instead of rayon, always 4 of them.
+/// parallel sort uses scoped threads instead of rayon, reporting 4 threads for
+/// stripe counts while spawning a scoped thread per task.
 #[cfg(feature = "parallel")]
 fn on_four_threads<R: Send>(op: impl FnOnce() -> R + Send) -> R {
     #[cfg(not(miri))]

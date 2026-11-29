@@ -15,8 +15,9 @@ fn native_cpu() -> bool {
         .any(|flag| flag.contains("target-cpu=native"))
 }
 
-/// Compiles the C++ shim. Uses `-march=native` exactly when the Rust code is
-/// built with `-C target-cpu=native`, so both sides get the same treatment.
+/// Compiles the C++ shim. Uses `-march=native` (or `-mcpu=native` on aarch64)
+/// exactly when the Rust code is built with `-C target-cpu=native`, so both
+/// sides get the same treatment.
 #[cfg(feature = "cpp")]
 fn build_cpp() {
     use std::path::Path;
@@ -27,6 +28,8 @@ fn build_cpp() {
     }
 
     let native = native_cpu();
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
     let mut build = cc::Build::new();
     build
@@ -35,18 +38,73 @@ fn build_cpp() {
         .file("cpp/shim.cpp")
         .include(include)
         .define("NDEBUG", None)
+        // IPS4o gates its parallel code on `_REENTRANT`; Apple Clang does not
+        // define it under `-pthread`, so set it explicitly everywhere.
+        .define("_REENTRANT", None)
         .flag("-pthread")
         .opt_level(3)
         .warnings(false);
     if native {
-        build.flag("-march=native");
+        if target_arch == "aarch64" {
+            // Both Apple Clang and GCC accept `-mcpu=native` on ARM64
+            // (Apple Clang rejects `-march=native`).
+            build.flag("-mcpu=native");
+        } else {
+            build.flag("-march=native");
+        }
     }
+
+    let macos_tbb = if target_os == "macos" {
+        find_macos_tbb()
+    } else {
+        None
+    };
+    if let Some(ref prefix) = macos_tbb {
+        build.include(prefix.join("include"));
+    }
+
     build.compile("ips4o_shim");
+
+    if let Some(prefix) = macos_tbb {
+        let lib_dir = prefix.join("lib");
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
+    }
+
     // The parallel C++ IPS4o uses TBB's concurrent queue and C++ threads.
     println!("cargo:rustc-link-lib=tbb");
     println!("cargo:rustc-link-lib=pthread");
-    println!("cargo:rustc-link-lib=atomic");
+    if target_os == "linux" {
+        // GCC/libstdc++ needs libatomic for wide (128-bit) atomics in C++ IPS4o;
+        // macOS/Apple Clang has no separate libatomic.
+        println!("cargo:rustc-link-lib=atomic");
+    }
 
     println!("cargo:rerun-if-changed=cpp/shim.cpp");
     println!("cargo:rerun-if-changed=third_party/ips4o/include");
+}
+
+#[cfg(feature = "cpp")]
+fn find_macos_tbb() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    println!("cargo:rerun-if-env-changed=TBB_PREFIX");
+    if let Ok(prefix) = std::env::var("TBB_PREFIX") {
+        if !prefix.is_empty() {
+            return Some(PathBuf::from(prefix));
+        }
+    }
+    if let Ok(out) = Command::new("brew").args(["--prefix", "tbb"]).output() {
+        if out.status.success() {
+            let prefix = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !prefix.is_empty() {
+                return Some(PathBuf::from(prefix));
+            }
+        }
+    }
+    ["/opt/homebrew/opt/tbb", "/usr/local/opt/tbb"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.join("include").is_dir())
 }

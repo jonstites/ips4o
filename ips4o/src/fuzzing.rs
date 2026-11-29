@@ -54,7 +54,7 @@ where
     })
 }
 
-/// Runs one partitioning step on `input`, in place (`stripes == 0`) or in
+/// Runs one partitioning step on `input`, sequentially (`stripes == 0`) or in
 /// parallel with up to `stripes` stripes, and checks the result against the
 /// reference with the same seed: same buckets (as multisets), same
 /// splitters in between. Inputs too short to partition pass trivially.

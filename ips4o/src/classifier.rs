@@ -123,11 +123,6 @@ impl<T> Classifier<T> {
         self.layout
     }
 
-    /// The splitter with 1-based sorted `rank`.
-    pub(crate) fn splitter(&self, rank: usize) -> &T {
-        &self.tree[node_of_rank(rank, self.layout.log_buckets) - 1]
-    }
-
     /// Returns the bucket of `x`. The result is in `0..num_buckets()` for
     /// *any* `is_less`, even one that is not a strict weak order, because the
     /// index is built from exactly `L` (or `L + 1`) single-bit decisions.
@@ -177,7 +172,15 @@ impl<T> Classifier<T> {
             *bucket = if self.layout.equal_buckets {
                 // We know x <= s_{leaf+1}; it is equal iff !(x < s_{leaf+1}).
                 let rank = leaf + 1;
-                let equal = rank <= self.tree.len() && !is_less(x, self.splitter(rank));
+                let equal = if rank <= self.tree.len() {
+                    let idx = node_of_rank(rank, log_buckets) - 1;
+                    debug_assert!(idx < self.tree.len());
+                    // SAFETY: `1 <= rank <= 2^L - 1 = tree.len()`, and
+                    // `node_of_rank` is a bijection on `1..=2^L - 1`.
+                    !is_less(x, unsafe { self.tree.get_unchecked(idx) })
+                } else {
+                    false
+                };
                 2 * leaf + equal as usize
             } else {
                 leaf

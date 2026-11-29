@@ -42,7 +42,8 @@ faster in a generic one. So we benchmark two builds:
 - **generic** (primary): default flags, what users of the crate get. Run the
   full sweep.
 - **native**: `-C target-cpu=native`, with the C++ built with `-march=native`
-  to match. Run a smaller sweep as a regression check.
+  (`-mcpu=native` on aarch64) to match. Run a smaller sweep as a regression
+  check.
 
 `run.sh` builds both into separate target directories and runs them pinned to
 one core (`BENCH_CPU`, default 2). Every CSV row records its build.
@@ -66,7 +67,8 @@ uv run benchmarks/plot.py benchmarks/results/quick-*.csv
 ```
 
 For a single build without the script, the build script compiles the C++ with
-`-march=native` exactly when Rust gets `-C target-cpu=native`:
+`-march=native` (`-mcpu=native` on aarch64) exactly when Rust gets
+`-C target-cpu=native`:
 
 ```sh
 cargo run -p benchmarks --release --features cpp -- --types u64 --out benchmarks/results/u64.csv
@@ -76,7 +78,11 @@ cargo run -p benchmarks --release --features cpp -- --types u64 --out benchmarks
 `--min-log`/`--max-log`/`--log-step` (sizes as powers of two),
 `--max-bytes` (skips sizes that don't fit), `--min-time` (per measurement).
 
-Results go to `benchmarks/results/`, which is git-ignored.
+Results go to `benchmarks/results/`, which is git-ignored. `python3 benchmarks/summarize.py benchmarks/results/*.csv` prints a compact Markdown summary table.
+
+### Cross-hardware CI runs
+
+The manual workflow [`.github/workflows/benchmarks.yml`](../.github/workflows/benchmarks.yml) (`workflow_dispatch` only) runs the quick sequential sweep (generic and optional native builds) plus an optional parallel sweep across `ubuntu-latest` (x86_64), `ubuntu-24.04-arm` (ARM64), and `macos-15` (Apple Silicon), posts Markdown tables from `summarize.py` to the job summary, and uploads the raw CSVs and hardware info as artifacts.
 
 ## Getting trustworthy numbers
 

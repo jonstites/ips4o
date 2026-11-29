@@ -14,7 +14,7 @@
 //!    the stripe) as blocks, and their bucket ids are recorded.
 //! 3. **Bookkeeping** ([`buckets`]). Bucket boundaries and block-aligned
 //!    areas ([`Buckets`]), and each area's full blocks moved to its front
-//!    ([`compact_areas`], parallel sort only: in the sequential sort they
+//!    (`compact_areas`, parallel sort only: in the sequential sort they
 //!    already are).
 //! 4. **Block permutation** ([`permute`]). Move every full block into the
 //!    block-aligned area of its bucket.

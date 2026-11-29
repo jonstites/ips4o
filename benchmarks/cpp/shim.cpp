@@ -1,8 +1,8 @@
 // C ABI wrappers around the C++ IPS4o and std::sort, for the Rust benchmark
 // runner. Element layouts must match the #[repr(C)] types in src/inputs.rs.
 //
-// Compiled with -pthread, which defines _REENTRANT and enables IPS4o's
-// parallel code (linked against TBB).
+// Compiled with -pthread and -D_REENTRANT, which enables IPS4o's parallel
+// code (linked against TBB).
 
 #include <algorithm>
 #include <cstddef>
