@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use inputs::{Distribution, Element, Pair, Record100, Rng};
+use inputs::{Distribution, Element, Pair, ProtoRecord, Record100, Rng};
 
 const USAGE: &str = "\
 usage: benchmarks [options]
@@ -27,7 +27,7 @@ usage: benchmarks [options]
                      all types); parallel: the same for the parallel sorters,
                      sizes 2^16..2^28; full: the defaults below. Later options
                      override.
-  --types LIST       element types: u64,f64,pair,record100,string (default: u64)
+  --types LIST       element types: u64,f64,pair,record100,string,proto (default: u64)
   --dists LIST       distributions (default: all): uniform, exponential,
                      almost_sorted, root_dup, two_dup, eight_dup, sorted,
                      reverse_sorted, all_equal
@@ -197,6 +197,7 @@ fn main() -> ExitCode {
             "pair" => run::<Pair>(&opts, &mut out),
             "record100" => run::<Record100>(&opts, &mut out),
             "string" => run::<String>(&opts, &mut out),
+            "proto" => run::<ProtoRecord>(&opts, &mut out),
             _ => Err(format!("unknown type: {name}")),
         };
         if let Err(message) = result {
@@ -207,9 +208,9 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Approximate memory per element, counting a `String`'s heap buffer.
+/// Approximate memory per element, counting heap allocations owned by `T`.
 fn bytes_per_element<T: Element>() -> usize {
-    size_of::<T>() + if T::NAME == "string" { 16 } else { 0 }
+    size_of::<T>() + T::HEAP_BYTES
 }
 
 fn run<T: Element>(opts: &Options, out: &mut dyn Write) -> Result<(), String> {
