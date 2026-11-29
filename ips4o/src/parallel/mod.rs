@@ -1,25 +1,25 @@
 //! The parallel sort, on rayon (on scoped threads under Miri; see
 //! [`tasks`]).
 //!
-//! A parallel partitioning step ([`partition`]) runs the sequential phases
-//! with the work split across `t` *stripes* (block-aligned slices of the
-//! input) and tasks:
+//! A parallel partitioning step ([`partition()`]) runs the phases of
+//! [`crate::partition`] with the work split across `t` *stripes*
+//! (block-aligned slices of the input) and tasks:
 //!
 //! 1. **Splitters**, sequentially, as in the sequential sort.
 //! 2. **Local classification**, one task per stripe, each with its own
-//!    buffers (`inplace::local::classify` on the stripe; see
+//!    buffers (`partition::local::classify` on the stripe; see
 //!    [`classify_stripes`]).
 //! 3. **Bookkeeping**, sequentially: bucket sizes, and within each bucket's
 //!    area, full blocks moved to the front over the gaps that stripes left
-//!    (see [`compact_areas`]).
+//!    (see `partition::compact_areas`).
 //! 4. **Block permutation**, `t` tasks sharing atomic bucket pointers
-//!    (`inplace::permute`).
+//!    (`partition::permute`).
 //! 5. **Cleanup**, parallel over buckets ([`cleanup`]).
 //! 6. **Splitter reinsertion**, sequentially.
 //!
 //! Then the buckets are sorted in parallel: ones holding at least about 1.5
 //! threads' shares of the input with another parallel partitioning step,
-//! the rest with the sequential sort (see [`recurse`]).
+//! the rest with the sequential sort (see [`ParSort::sort`]).
 //!
 //! Each phase is one [`tasks::for_each`], which returns when all of its
 //! tasks have finished: that is the barrier. No task ever waits for a task
@@ -31,25 +31,27 @@
 //! As in the sequential sort, only phases 1 and 2 call the comparator. In
 //! phase 2, a stripe whose task panics restores itself (its own guard).
 //! `tasks::for_each` runs every started task to completion before passing
-//! the panic on; [`classify_stripes`] catches it, restores the stripes that
-//! finished ([`restore_stripe`]), and resumes unwinding, which lets the
-//! splitter guard put the splitters back. Phases 3-6 abort on unwind.
+//! the panic on; [`classify_stripes`] catches it, empties the buffers of
+//! the stripes that finished back into their holes, and resumes unwinding,
+//! which lets the splitter guard put the splitters back. Phases 3-6 abort
+//! on unwind.
 
 mod cleanup;
 mod tasks;
 
 use std::cmp::Ordering;
+use std::marker::PhantomData;
 use std::mem;
 use std::panic::{self, AssertUnwindSafe};
-use std::ptr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use crate::classifier::{Classifier, select_splitters};
-use crate::config::{Config, base_case_size, block_size};
-use crate::inplace::permute::{BlockPermutation, SharedPointers};
-use crate::inplace::{self, Partition, Scratch, SplitterGuard, local};
-use crate::util::{AbortOnUnwind, Rng};
+use crate::classifier::Classifier;
+use crate::config::{Config, base_case_size, block_size, depth_limit};
+use crate::partition::permute::{BlockPermutation, SharedPointers};
+use crate::partition::{Buckets, Partition, Scratch, SplitterGuard, compact_areas, local};
+use crate::sequential;
+use crate::util::Rng;
 
 /// A raw pointer that may cross threads. Every use documents why the
 /// accesses from different threads don't conflict.
@@ -99,6 +101,10 @@ impl<T> ScratchPool<T> {
 
     /// Returns `scratch`, whose buffers must be empty.
     fn give(&self, scratch: Scratch<T>) {
+        debug_assert!(
+            scratch.buffer_fill.iter().all(|&fill| fill == 0),
+            "buffers not empty"
+        );
         self.free
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -119,11 +125,13 @@ where
     if sort_if_presorted::<T, F, C>(v, compare) {
         return;
     }
-    let depth_limit = 2 * v.len().ilog2();
-    let pool = ScratchPool::new(block_size::<T, C>());
-    // One thread's share of the input (see `recurse`).
-    let share = v.len().div_ceil(tasks::num_threads());
-    recurse::<T, F, C>(v, compare, seed, depth_limit, share, &pool);
+    let sorter = ParSort::<T, F, C> {
+        compare,
+        share: v.len().div_ceil(tasks::num_threads()),
+        pool: ScratchPool::new(block_size::<T, C>()),
+        config: PhantomData,
+    };
+    sorter.sort(v, seed, depth_limit(v.len()));
 }
 
 /// Pairs checked sequentially before [`sort_if_presorted`] spawns tasks.
@@ -134,7 +142,7 @@ const PRESORTED_PREFIX: usize = 64;
 /// Pairs each task checks between looks at the shared stop flag.
 const PRESORTED_PIECE: usize = 1024;
 
-/// [`inplace::sort_if_presorted`], with the scan and the reversal split
+/// [`sequential::sort_if_presorted`], with the scan and the reversal split
 /// across threads: same result, and the same comparisons (each adjacent
 /// pair once, plus one to pick the direction) when the input is presorted.
 /// Unsorted input stops early: a short sequential prefix, then each task
@@ -150,7 +158,7 @@ where
     let n = v.len();
     let tasks = stripes_for::<C>(n);
     if tasks < 2 || n <= PRESORTED_PREFIX {
-        return inplace::sort_if_presorted(v, &mut |a, b| compare(a, b));
+        return sequential::sort_if_presorted(v, &mut |a, b| compare(a, b));
     }
     let descending = compare(&v[n - 1], &v[0]) == Ordering::Less;
     let in_order = |w: &[T]| {
@@ -223,64 +231,66 @@ fn stripes_for<C: Config>(len: usize) -> usize {
     tasks::num_threads().min(len / C::PAR_MIN_STRIPE)
 }
 
-/// Sorts `v`: with a parallel partitioning step and parallel recursion if
-/// it is big enough, else sequentially.
-///
-/// `share` is one thread's share of the whole input. A bucket gets about one
-/// stripe (thread) per share it holds, as in C++ IPS⁴o, so a bucket smaller
-/// than about 1.5 shares is sorted sequentially. By then all threads are
-/// busy with buckets anyway; a parallel step per bucket would only add
-/// phase barriers (2²² u64 with many duplicates sorted 2x slower when every
-/// bucket over `2 * PAR_MIN_STRIPE` got one).
-fn recurse<T, F, C>(
-    v: &mut [T],
-    compare: &F,
-    seed: u64,
-    depth_limit: u32,
+/// The state that every task of one parallel sort shares.
+struct ParSort<'a, T, F, C> {
+    compare: &'a F,
+    /// One thread's share of the whole input (see [`ParSort::sort`]).
     share: usize,
-    pool: &ScratchPool<T>,
-) where
+    pool: ScratchPool<T>,
+    config: PhantomData<fn() -> C>,
+}
+
+impl<T, F, C> ParSort<'_, T, F, C>
+where
     T: Send + Sync,
     F: Fn(&T, &T) -> Ordering + Sync,
     C: Config,
 {
-    let stripes = stripes_for::<C>(v.len()).min((v.len() + share / 2) / share);
-    if stripes < 2 || depth_limit == 0 || v.len() <= base_case_size::<T, C>() {
-        let mut scratch = pool.take();
-        inplace::sort_unchecked_with::<T, _, C>(
-            v,
-            &mut |a, b| compare(a, b),
-            seed,
-            depth_limit,
-            &mut scratch,
-        );
-        pool.give(scratch);
-        return;
+    /// Sorts `v`: with a parallel partitioning step and parallel recursion
+    /// if it is big enough, else sequentially. Skips the entry checks
+    /// (zero-sized types, presorted input).
+    ///
+    /// A bucket gets about one stripe (thread) per `share` it holds, as in
+    /// C++ IPS⁴o, so a bucket smaller than about 1.5 shares is sorted
+    /// sequentially. By then all threads are busy with buckets anyway; a
+    /// parallel step per bucket would only add phase barriers (2²² u64 with
+    /// many duplicates sorted 2x slower when every bucket over
+    /// `2 * PAR_MIN_STRIPE` got one).
+    fn sort(&self, v: &mut [T], seed: u64, depth_limit: u32) {
+        let share = self.share;
+        let stripes = stripes_for::<C>(v.len()).min((v.len() + share / 2) / share);
+        if stripes < 2 || depth_limit == 0 || v.len() <= base_case_size::<T, C>() {
+            let mut scratch = self.pool.take();
+            let compare = &mut |a: &T, b: &T| (self.compare)(a, b);
+            sequential::Sorter::<T, _, C>::new(compare, seed, &mut scratch).sort(v, depth_limit);
+            self.pool.give(scratch);
+            return;
+        }
+
+        let mut rng = Rng::new(seed);
+        let part = partition::<T, F, C>(v, self.compare, &mut rng, stripes, &self.pool);
+
+        // Cut `v` into the disjoint buckets that still need sorting.
+        let mut buckets = Vec::new();
+        let mut rest = v;
+        let mut consumed = 0;
+        for range in part.buckets_to_sort() {
+            let (_, tail) = mem::take(&mut rest).split_at_mut(range.start - consumed);
+            let (bucket, tail) = tail.split_at_mut(range.len());
+            rest = tail;
+            consumed = range.end;
+            buckets.push((bucket, rng.next_u64()));
+        }
+
+        tasks::for_each(buckets, |(bucket, seed)| {
+            self.sort(bucket, seed, depth_limit - 1)
+        });
     }
-
-    let mut rng = Rng::new(seed);
-    let part = partition::<T, F, C>(v, compare, &mut rng, stripes, pool);
-
-    // Cut `v` into the disjoint buckets that still need sorting.
-    let mut buckets = Vec::new();
-    let mut rest = v;
-    let mut consumed = 0;
-    for range in part.buckets_to_sort() {
-        let (_, tail) = mem::take(&mut rest).split_at_mut(range.start - consumed);
-        let (bucket, tail) = tail.split_at_mut(range.len());
-        rest = tail;
-        consumed = range.end;
-        buckets.push((bucket, rng.next_u64()));
-    }
-
-    tasks::for_each(buckets, |(bucket, seed)| {
-        recurse::<T, F, C>(bucket, compare, seed, depth_limit - 1, share, pool)
-    });
 }
 
 /// One parallel partitioning step over at most `stripes` stripes (fewer if
 /// the input has fewer blocks). Same result layout as
-/// `inplace::partition`: with the same `rng`, it picks the same splitters
+/// `sequential::partition`: with the same `rng`, it picks the same splitters
 /// and produces the same buckets.
 pub(crate) fn partition<T, F, C>(
     v: &mut [T],
@@ -294,20 +304,13 @@ where
     F: Fn(&T, &T) -> Ordering + Sync,
     C: Config,
 {
-    // Phase 1: splitters (only swaps, so panics are harmless).
-    let layout = select_splitters::<T, _, C>(v, &mut |a, b| compare(a, b), rng);
-    let m = layout.num_splitters();
-    let n = v.len();
+    // Phase 1: splitters (only swaps, so panics are harmless). From here on,
+    // `v` is only reachable through `splitters` and `data[..len]`.
+    let (splitters, data, len) = SplitterGuard::select::<_, C>(v, &mut |a, b| compare(a, b), rng);
+    let data = SendPtr(data);
+    let layout = splitters.classifier().layout();
     let num_buckets = layout.num_buckets();
     let bs = block_size::<T, C>();
-    // From here on, all access goes through `base`, until we return.
-    let base = v.as_mut_ptr();
-    // SAFETY: as in `inplace::partition`.
-    let splitters = unsafe { SplitterGuard::take(base, layout) };
-
-    // SAFETY: `m <= n`.
-    let data = SendPtr(unsafe { base.add(m) });
-    let len = n - m;
     // Block-aligned stripes; the last one takes the remainder.
     let stripe_len = len.div_ceil(stripes).div_ceil(bs) * bs;
     let stripes = len.div_ceil(stripe_len);
@@ -329,8 +332,8 @@ where
         )
     };
 
-    // Phases 3-6 never call the comparator and must not unwind.
-    let bomb = AbortOnUnwind;
+    // Phases 3-6 never call the comparator; any unwind from here aborts.
+    let splitters = splitters.commit();
 
     // Phase 3: bucket sizes, the global block ids, and compacted areas.
     let mut sizes = vec![0; num_buckets];
@@ -339,7 +342,7 @@ where
             *total += size;
         }
     }
-    let bucket_starts = inplace::bucket_starts(&sizes, len);
+    let buckets = Buckets::from_sizes(&sizes, len, bs);
 
     let mut ids = vec![0u16; len / bs];
     for (i, scratch) in scratches.iter().enumerate() {
@@ -352,7 +355,7 @@ where
         block * bs < stripe * stripe_len + written[stripe]
     };
     // SAFETY: the state `local::classify` leaves in each stripe.
-    let filled = unsafe { compact_areas(data.get(), len, bs, &bucket_starts, &mut ids, full) };
+    let filled = unsafe { compact_areas(data.get(), &buckets, &mut ids, full) };
 
     // Phase 4: block permutation, one task per stripe, each with its
     // stripe's swap blocks. The first stripe's overflow block serves them all.
@@ -363,9 +366,7 @@ where
     let permutation = unsafe {
         BlockPermutation::<_, SharedPointers>::new(
             data.get(),
-            len,
-            bs,
-            &bucket_starts,
+            &buckets,
             &filled,
             &ids,
             overflow.get(),
@@ -377,29 +378,20 @@ where
     });
     let placed = permutation.finish();
 
-    // Phase 5: cleanup.
-    let buffers: Vec<SendPtr<T>> = scratches
-        .iter_mut()
-        .map(|s| SendPtr(s.buffers_ptr()))
-        .collect();
-    let fills: Vec<&[usize]> = scratches.iter().map(|s| &s.buffer_fill[..]).collect();
+    // Phase 5: cleanup (moves every buffered element out and marks the
+    // buffers empty).
+    let mut buffers: Vec<_> = scratches.iter_mut().map(Scratch::buffers).collect();
     // SAFETY: the state block permutation leaves, with every stripe's buffers.
-    unsafe { cleanup::cleanup(data, &placed, overflow, &buffers, &fills) };
+    unsafe { cleanup::cleanup(data, &placed, overflow, &mut buffers) };
 
-    // Phase 6: splitters back between the buckets.
-    // SAFETY: `data` is fully partitioned, with bucket sizes from
-    // `bucket_starts`.
-    unsafe { splitters.reinsert(&bucket_starts) };
-    bomb.defuse();
+    // Phase 6: splitters back between the buckets (also disarms abort).
+    // SAFETY: `data` is fully partitioned, laid out as `buckets` says.
+    unsafe { splitters.reinsert(&buckets) };
 
-    // The buffers are empty again; keep them for the next step.
     for scratch in scratches {
         pool.give(scratch);
     }
-    Partition {
-        layout,
-        bucket_starts,
-    }
+    Partition { layout, buckets }
 }
 
 /// Phase 2: local classification of each stripe of `data[..len]` (all
@@ -408,8 +400,8 @@ where
 ///
 /// If the comparator panics, every stripe is restored to a permutation of
 /// its contents before the panic resumes: a stripe whose own task panicked
-/// restores itself, finished stripes are restored here
-/// ([`restore_stripe`]), and unstarted ones were never touched.
+/// restores itself, finished stripes are restored here (their buffers
+/// emptied into their holes), and unstarted ones were never touched.
 ///
 /// # Safety
 ///
@@ -460,83 +452,15 @@ where
         // `tasks::for_each` has returned, so no task touches the stripes
         // now.
         for i in (0..stripes).filter(|&i| done[i]) {
-            // SAFETY: stripe `i` finished local classification, so it and
-            // its scratch are in the state `restore_stripe` expects.
-            unsafe {
-                restore_stripe(
-                    data.get().add(i * stripe_len),
-                    written[i],
-                    &mut scratches[i],
-                )
-            };
+            // SAFETY: `written[i]` is within stripe `i`, which is within
+            // `data[..len]`.
+            let holes = unsafe { data.get().add(i * stripe_len + written[i]) };
+            // SAFETY: stripe `i` finished local classification, so its
+            // holes start there and number exactly as many as its buffered
+            // elements.
+            unsafe { scratches[i].buffers().drain_into(holes) };
         }
         panic::resume_unwind(payload);
     }
     written
-}
-
-/// Within each bucket's area, moves the full blocks to the front, so that
-/// each area is `[full blocks | empty]` as block permutation expects. After
-/// local classification, full blocks only sit at the start of each stripe,
-/// so an area spanning a stripe boundary has a gap in the middle. Returns,
-/// for each bucket, the end of its full blocks (a block index).
-///
-/// `full(block)` says whether a block position holds a full block.
-///
-/// # Safety
-///
-/// `data[..len]` as local classification leaves it in every stripe, with
-/// `ids` the bucket of each full block (by global block position).
-unsafe fn compact_areas<T>(
-    data: *mut T,
-    len: usize,
-    bs: usize,
-    bucket_starts: &[usize],
-    ids: &mut [u16],
-    full: impl Fn(usize) -> bool,
-) -> Vec<usize> {
-    let num_buckets = bucket_starts.len() - 1;
-    let blocks = len / bs;
-    (0..num_buckets)
-        .map(|b| {
-            let lo = bucket_starts[b].div_ceil(bs);
-            let hi = bucket_starts[b + 1].div_ceil(bs).min(blocks);
-            let mut write = lo;
-            for block in lo..hi {
-                if full(block) {
-                    if block != write {
-                        // SAFETY: `block` is full, `write < block` is empty
-                        // (everything full before `block` is already packed
-                        // below `write`); both are whole blocks in `data`.
-                        unsafe {
-                            ptr::copy_nonoverlapping(data.add(block * bs), data.add(write * bs), bs)
-                        };
-                        ids[write] = ids[block];
-                    }
-                    write += 1;
-                }
-            }
-            write
-        })
-        .collect()
-}
-
-/// Undoes local classification for a stripe that finished it: its holes
-/// start at `written`, and its buffers hold exactly enough elements to fill
-/// them. (A stripe whose own task panicked restored itself already, and an
-/// unstarted stripe was never touched.)
-///
-/// # Safety
-///
-/// `stripe` and `scratch` must be in the state `local::classify` returns.
-unsafe fn restore_stripe<T>(stripe: *mut T, written: usize, scratch: &mut Scratch<T>) {
-    let bs = scratch.block_size;
-    let buffers = scratch.buffers_ptr();
-    let mut hole = written;
-    for (bucket, fill) in scratch.buffer_fill.iter_mut().enumerate() {
-        // SAFETY: the holes number exactly as many as the buffered elements.
-        unsafe { ptr::copy_nonoverlapping(buffers.add(bucket * bs), stripe.add(hole), *fill) };
-        hole += *fill;
-        *fill = 0;
-    }
 }

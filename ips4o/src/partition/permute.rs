@@ -1,11 +1,9 @@
-//! Phase 3 (phase 4 of the parallel sort): block permutation, shared by the
-//! sequential sort (one task) and the parallel sort (one task per stripe).
+//! Phase 4: block permutation, shared by the sequential sort (one task)
+//! and the parallel sort (one task per stripe).
 //!
-//! Every full block moves into its bucket's *area*: the blocks from
-//! `ceil(start / B)` to `ceil(end / B)`, where `[start, end)` is the
-//! bucket's final range and `B` the block size. An area can hold at least
-//! `floor(size / B)` blocks, which is at least the bucket's block count (see
-//! `local::classify`), so blocks never run out of room.
+//! Every full block moves into its bucket's *area* (see [`Buckets`]), the
+//! blocks that begin inside the bucket's final range. Each area has room
+//! for all of its bucket's blocks.
 //!
 //! Each bucket has two block pointers into its area, packed into one
 //! `AtomicU64` (`write` in the high half, `read` in the low half):
@@ -21,9 +19,9 @@
 //! next. If the slot is empty, it drops the block there and the chain ends.
 //! Every block moves at most twice.
 //!
-//! One slot can extend past `len`: the last block of the last area, when
-//! `len` is not a multiple of `B`. A block headed there goes to the overflow
-//! buffer instead, and cleanup sorts it out.
+//! One slot can extend past the data: the last block of the last area, when
+//! the length is not a multiple of the block size. A block headed there
+//! goes to the overflow buffer instead, and cleanup sorts it out.
 //!
 //! # Concurrency
 //!
@@ -48,17 +46,21 @@
 //! the slot is unprocessed, and placed slots are never read again.
 
 use std::cell::Cell;
+#[cfg(feature = "parallel")]
 use std::hint;
 use std::mem::MaybeUninit;
 use std::ptr;
+#[cfg(feature = "parallel")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+use super::Buckets;
 
 /// Where block permutation left each bucket.
 pub(crate) struct Placed<'a> {
-    pub(crate) block_size: usize,
     /// As passed to [`BlockPermutation::new`].
-    pub(crate) bucket_starts: &'a [usize],
+    pub(crate) buckets: &'a Buckets,
     /// For each bucket, one past the last block (by block index) placed in
     /// its area.
     pub(crate) write: Vec<usize>,
@@ -85,6 +87,7 @@ pub(crate) trait BucketPointers {
 }
 
 /// Bucket pointers for concurrent tasks (see the module docs).
+#[cfg(feature = "parallel")]
 pub(crate) struct SharedPointers {
     /// `write << 32 | read`.
     packed: AtomicU64,
@@ -92,6 +95,7 @@ pub(crate) struct SharedPointers {
     readers: AtomicUsize,
 }
 
+#[cfg(feature = "parallel")]
 impl BucketPointers for SharedPointers {
     fn new(write: usize, read: usize) -> Self {
         SharedPointers {
@@ -192,15 +196,17 @@ impl BucketPointers for LocalPointers {
 /// [`finish`]: BlockPermutation::finish
 pub(crate) struct BlockPermutation<'a, 'i, T, P> {
     data: *mut T,
-    len: usize,
-    block_size: usize,
-    bucket_starts: &'a [usize],
+    buckets: &'a Buckets,
     ids: &'i [u16],
     overflow: *mut T,
     pointers: Vec<P>,
-    /// `usize::MAX` until a block goes to the overflow buffer.
+    /// The bucket whose block went to the overflow buffer, or
+    /// [`NO_OVERFLOW`].
     overflow_bucket: AtomicUsize,
 }
+
+/// `overflow_bucket` until a block goes to the overflow buffer.
+const NO_OVERFLOW: usize = usize::MAX;
 
 // SAFETY: tasks share `data` and `overflow`, but the claim protocol (module
 // docs) gives each block copy exclusive access to its source and
@@ -213,39 +219,34 @@ impl<'a, 'i, T, P: BucketPointers> BlockPermutation<'a, 'i, T, P> {
     ///
     /// # Safety
     ///
-    /// `data[..len]` must be valid for reads and writes, and for each bucket
-    /// `b` (with `[bucket_starts[b], bucket_starts[b + 1])` its final range),
-    /// its area must hold full blocks from its start up to block `filled[b]`,
-    /// with their buckets in `ids` (by block index), and be uninitialized
-    /// after. No bucket may have more full blocks in total than its area
-    /// holds. `overflow` must have room for one block. Until `finish`,
-    /// nothing else may access `data[..len]` or `overflow`.
+    /// With `len = buckets.total_len()`, `data[..len]` must be valid for
+    /// reads and writes, and each bucket `b`'s area must hold full blocks
+    /// from its start up to block `filled[b]`, with their buckets in `ids`
+    /// (by block index), and be uninitialized after. No bucket may have more
+    /// full blocks in total than its area holds. `overflow` must have room
+    /// for one block. Until `finish`, nothing else may access `data[..len]`
+    /// or `overflow`.
     pub(crate) unsafe fn new(
         data: *mut T,
-        len: usize,
-        block_size: usize,
-        bucket_starts: &'a [usize],
+        buckets: &'a Buckets,
         filled: &[usize],
         ids: &'i [u16],
         overflow: *mut T,
     ) -> Self {
         assert!(
-            len / block_size < u32::MAX as usize,
+            buckets.total_len().div_ceil(buckets.block_size()) <= u32::MAX as usize,
             "too many blocks for 32-bit bucket pointers"
         );
-        let area_start = |b: usize| bucket_starts[b].div_ceil(block_size);
-        let pointers = (0..bucket_starts.len() - 1)
-            .map(|b| P::new(area_start(b), filled[b]))
+        let pointers = (0..buckets.num_buckets())
+            .map(|b| P::new(buckets.area(b).start, filled[b]))
             .collect();
         BlockPermutation {
             data,
-            len,
-            block_size,
-            bucket_starts,
+            buckets,
             ids,
             overflow,
             pointers,
-            overflow_bucket: AtomicUsize::new(usize::MAX),
+            overflow_bucket: AtomicUsize::new(NO_OVERFLOW),
         }
     }
 
@@ -253,87 +254,93 @@ impl<'a, 'i, T, P: BucketPointers> BlockPermutation<'a, 'i, T, P> {
     /// wrapping around, until none has unprocessed blocks left. `swap` is
     /// this task's room for two blocks.
     pub(crate) fn run(&self, first_bucket: usize, swap: &mut [MaybeUninit<T>]) {
-        let bs = self.block_size;
-        let num_buckets = self.pointers.len();
+        let bs = self.buckets.block_size();
         assert!(swap.len() >= 2 * bs, "swap space too small");
         let swap = swap.as_mut_ptr().cast::<T>();
-        let ids = self.ids;
-        let pointers = &self.pointers[..];
-        let area_start = |b: usize| self.bucket_starts[b].div_ceil(bs);
-        // Pointer arithmetic only; each copy below justifies its own bounds.
-        let block = |slot: usize| self.data.wrapping_add(slot * bs);
-        let swap_block = |which: usize| swap.wrapping_add(which * bs);
-
+        let num_buckets = self.pointers.len();
         for primary in (first_bucket..num_buckets).chain(0..first_bucket) {
-            while let Some(slot) = pointers[primary].claim_read() {
-                let mut current = 0;
+            let pointers = &self.pointers[primary];
+            while let Some(slot) = pointers.claim_read() {
                 // SAFETY: we claimed `slot`, an unprocessed full block; no
                 // one else reads or writes it until we call `done_reading`.
-                unsafe { ptr::copy_nonoverlapping(block(slot), swap_block(current), bs) };
-                let mut dest = ids[slot] as usize;
-                pointers[primary].done_reading();
-
-                loop {
-                    let (slot, unprocessed) = pointers[dest].claim_write();
-                    if unprocessed {
-                        if ids[slot] as usize == dest {
-                            // Already in the right bucket.
-                            continue;
-                        }
-                        let other = 1 - current;
-                        // SAFETY: the slot is ours (see module docs) and
-                        // holds a full block: swap it out, ours in.
-                        unsafe {
-                            ptr::copy_nonoverlapping(block(slot), swap_block(other), bs);
-                            ptr::copy_nonoverlapping(swap_block(current), block(slot), bs);
-                        }
-                        dest = ids[slot] as usize;
-                        current = other;
-                    } else {
-                        // An empty slot. It's in `dest`'s area because no
-                        // bucket has more blocks than its area holds; checked
-                        // anyway, since a violation would write out of bounds.
-                        assert!(
-                            slot < area_start(dest + 1),
-                            "bucket {dest} overflowed its area"
-                        );
-                        pointers[dest].wait_for_readers();
-                        if (slot + 1) * bs > self.len {
-                            let previous = self.overflow_bucket.compare_exchange(
-                                usize::MAX,
-                                dest,
-                                SeqCst,
-                                SeqCst,
-                            );
-                            assert!(previous.is_ok(), "second overflow block");
-                            // SAFETY: only one block overflows, so the
-                            // overflow buffer is ours and empty.
-                            unsafe {
-                                ptr::copy_nonoverlapping(swap_block(current), self.overflow, bs)
-                            };
-                        } else {
-                            // SAFETY: the slot is empty, ours, within
-                            // `data[..len]`, and no one is copying out of it
-                            // any more.
-                            unsafe {
-                                ptr::copy_nonoverlapping(swap_block(current), block(slot), bs)
-                            };
-                        }
-                        break;
-                    }
-                }
+                unsafe { ptr::copy_nonoverlapping(self.block(slot), swap, bs) };
+                pointers.done_reading();
+                // SAFETY: `swap` has room for two blocks, the first holding
+                // the block just read from `slot`.
+                unsafe { self.carry(swap, self.ids[slot] as usize) };
             }
         }
+    }
+
+    /// Carries the block in the first half of `swap` to bucket `dest`: it
+    /// swaps out the block in `dest`'s next unprocessed slot (unless that
+    /// one is already in place) and carries that block on, alternating
+    /// between the halves of `swap`, until a block lands in an empty slot.
+    ///
+    /// # Safety
+    ///
+    /// `swap` must have room for two blocks, the first holding a full
+    /// block of bucket `dest` that is not in `data` any more.
+    unsafe fn carry(&self, swap: *mut T, mut dest: usize) {
+        let bs = self.buckets.block_size();
+        let swap_block = |which: usize| swap.wrapping_add(which * bs);
+        let mut current = 0;
+        loop {
+            let (slot, unprocessed) = self.pointers[dest].claim_write();
+            if !unprocessed {
+                // An empty slot. It's in `dest`'s area because no bucket
+                // has more blocks than its area holds; checked anyway,
+                // since a violation would write out of bounds.
+                assert!(
+                    slot < self.buckets.area(dest).end,
+                    "bucket {dest} overflowed its area"
+                );
+                self.pointers[dest].wait_for_readers();
+                if (slot + 1) * bs > self.buckets.total_len() {
+                    let previous =
+                        self.overflow_bucket
+                            .compare_exchange(NO_OVERFLOW, dest, SeqCst, SeqCst);
+                    assert!(previous.is_ok(), "second overflow block");
+                    // SAFETY: only one block overflows, so the overflow
+                    // buffer is ours and empty.
+                    unsafe { ptr::copy_nonoverlapping(swap_block(current), self.overflow, bs) };
+                } else {
+                    // SAFETY: the slot is empty, ours, within
+                    // `data[..len]`, and no one is copying out of it any
+                    // more.
+                    unsafe { ptr::copy_nonoverlapping(swap_block(current), self.block(slot), bs) };
+                }
+                return;
+            }
+            if self.ids[slot] as usize == dest {
+                // Already in the right bucket.
+                continue;
+            }
+            let other = 1 - current;
+            // SAFETY: the slot is ours (see module docs) and holds a full
+            // block: swap it out, ours in.
+            unsafe {
+                ptr::copy_nonoverlapping(self.block(slot), swap_block(other), bs);
+                ptr::copy_nonoverlapping(swap_block(current), self.block(slot), bs);
+            }
+            dest = self.ids[slot] as usize;
+            current = other;
+        }
+    }
+
+    /// The start of block `slot` in `data`. Pointer arithmetic only; each
+    /// copy justifies its own bounds.
+    fn block(&self, slot: usize) -> *mut T {
+        self.data.wrapping_add(slot * self.buckets.block_size())
     }
 
     /// Ends the permutation, once every task has returned from `run`.
     pub(crate) fn finish(self) -> Placed<'a> {
         let overflow_bucket = self.overflow_bucket.into_inner();
         Placed {
-            block_size: self.block_size,
-            bucket_starts: self.bucket_starts,
+            buckets: self.buckets,
             write: self.pointers.iter().map(P::write).collect(),
-            overflow_bucket: (overflow_bucket != usize::MAX).then_some(overflow_bucket),
+            overflow_bucket: (overflow_bucket != NO_OVERFLOW).then_some(overflow_bucket),
         }
     }
 }

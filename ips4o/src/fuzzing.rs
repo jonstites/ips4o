@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use crate::config::small::{EightBuckets, FourBuckets, TwoBuckets};
 use crate::config::{Config, DefaultConfig, base_case_size, block_size};
 use crate::util::Rng;
-use crate::{inplace, parallel, reference};
+use crate::{parallel, partition, reference, sequential};
 
 /// Calls `$body` with `$c` set to the configuration that `$config` picks
 /// (any byte maps to one of four).
@@ -38,7 +38,7 @@ macro_rules! with_config {
     };
 }
 
-/// Sorts `v` with the in-place or parallel sort (the latter on the current
+/// Sorts `v` with the sequential or parallel sort (the latter on the current
 /// rayon pool) under configuration `config`, with sampling seed `seed`.
 pub fn sort<T, F>(config: u8, parallel: bool, v: &mut [T], compare: &F, seed: u64)
 where
@@ -49,7 +49,7 @@ where
         if parallel {
             parallel::sort::<T, F, C>(v, compare, seed);
         } else {
-            inplace::sort::<T, _, C>(v, &mut |a, b| compare(a, b), seed);
+            sequential::sort::<T, _, C>(v, &mut |a, b| compare(a, b), seed);
         }
     })
 }
@@ -70,8 +70,8 @@ fn check_partition_with<C: Config>(input: &[u64], seed: u64, stripes: usize) -> 
         reference::partition::<_, _, C>(input.to_vec(), &mut u64::cmp, &mut Rng::new(seed));
     let mut v = input.to_vec();
     let got = if stripes == 0 {
-        let mut scratch = inplace::Scratch::new(block_size::<u64, C>());
-        inplace::partition::<_, _, C>(&mut v, &mut u64::cmp, &mut Rng::new(seed), &mut scratch)
+        let mut scratch = partition::Scratch::new(block_size::<u64, C>());
+        sequential::partition::<_, _, C>(&mut v, &mut u64::cmp, &mut Rng::new(seed), &mut scratch)
     } else {
         let pool = parallel::ScratchPool::new(block_size::<u64, C>());
         parallel::partition::<_, _, C>(&mut v, &u64::cmp, &mut Rng::new(seed), stripes, &pool)

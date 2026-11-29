@@ -14,7 +14,7 @@ use std::cmp::Ordering;
 use std::mem;
 
 use crate::classifier::{BucketLayout, Classifier, select_splitters};
-use crate::config::{Config, DefaultConfig, base_case_size};
+use crate::config::{Config, DefaultConfig, base_case_size, depth_limit};
 use crate::util::{Rng, base_case_sort, is_less, random_seed};
 
 /// Sorts `v` (unstable), returning the sorted vector.
@@ -50,12 +50,7 @@ where
     }
     let n = v.len();
     let mut rng = Rng::new(seed);
-    // Each level should shrink the input by a factor of at least 2. After
-    // twice the ideal depth, give up on sampling and use std's sort. Random
-    // sampling makes this vanishingly rare; it is cheap insurance that bounds
-    // the worst case at O(n log n) regardless.
-    let depth_limit = 2 * n.max(2).ilog2();
-    recurse::<T, F, C>(v, compare, &mut rng, depth_limit)
+    recurse::<T, F, C>(v, compare, &mut rng, depth_limit(n))
 }
 
 fn recurse<T, F, C>(mut v: Vec<T>, compare: &mut F, rng: &mut Rng, depth_limit: u32) -> Vec<T>
@@ -107,7 +102,7 @@ impl<T: Ord + Clone + std::fmt::Debug> Partition<T> {
     /// left `v` as described by `got`, against this one (same input, same
     /// seed): same layout, same buckets (as multisets), and the same
     /// splitters in between.
-    pub(crate) fn check(&self, v: &[T], got: &crate::inplace::Partition) -> Result<(), String> {
+    pub(crate) fn check(&self, v: &[T], got: &crate::partition::Partition) -> Result<(), String> {
         if got.layout != self.layout {
             return Err(format!(
                 "layout {:?}, expected {:?}",
