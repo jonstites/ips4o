@@ -17,7 +17,7 @@ pub(crate) struct Scratch<T> {
     /// re-classify, so they never call the comparator.
     pub(crate) block_ids: Vec<u16>,
     /// Two blocks for swapping during block permutation.
-    swap: Vec<MaybeUninit<T>>,
+    pub(crate) swap: Vec<MaybeUninit<T>>,
     /// Holds the one block that may not fit at the end of the input.
     overflow: Vec<MaybeUninit<T>>,
 }
@@ -54,10 +54,6 @@ impl<T> Scratch<T> {
     /// elements later.
     pub(crate) fn buffers_ptr(&mut self) -> *mut T {
         self.buffers.as_mut_ptr().cast()
-    }
-
-    pub(crate) fn swap_ptr(&mut self) -> *mut T {
-        self.swap.as_mut_ptr().cast()
     }
 
     pub(crate) fn overflow_ptr(&mut self) -> *mut T {

@@ -1,5 +1,32 @@
 //! Phases 4 and 5: cleanup and splitter reinsertion.
+//!
+//! Cleanup completes each bucket `[start, end)`. After block permutation, a
+//! bucket looks like this (`|` marks block boundaries, `B` the block size):
+//!
+//! ```text
+//!        start  area                       blocks_end  end
+//!   ... ---|-----|-----------------------------|--------|------ ...
+//!          [head)[ full blocks of this bucket )[ tail  )
+//! ```
+//!
+//! - The **head** `[start, area)` lies in the previous area, which may have
+//!   *spilled* its last block into it.
+//! - The **spill** is the part of this bucket's last block past `end`. It
+//!   is shorter than the head: the bucket has at most `size / B` blocks, so
+//!   `blocks_end - area <= size`, that is, `blocks_end - end <= area - start`.
+//! - The **tail** `[blocks_end, end)` is empty.
+//!
+//! The head and tail are filled from the spill, the overflow block (if this
+//! bucket owns it), and the bucket's buffers ([`Placed::fill_bucket`]).
+//! These add up exactly, because they are this bucket's elements that are
+//! not yet in its range.
+//!
+//! A bucket's head must be empty before it is filled, that is, the previous
+//! bucket's spill must have moved out. The sequential sort ([`cleanup`])
+//! handles buckets in order; the parallel sort first moves every spill out
+//! of the way.
 
+use std::mem;
 use std::ops::Range;
 use std::ptr;
 
@@ -7,80 +34,107 @@ use super::Scratch;
 use super::permute::Placed;
 use crate::classifier::BucketLayout;
 
-/// Completes each bucket `[start, end)`. After block permutation, a bucket
-/// looks like this (`|` marks block boundaries, `B` the block size):
-///
-/// ```text
-///        start  area                       blocks_end  end
-///   ... ---|-----|-----------------------------|--------|------ ...
-///          [head)[ full blocks of this bucket )[ tail  )
-/// ```
-///
-/// - The **head** `[start, area)` lies in the previous area, which may have
-///   *spilled* its last block into it. Processing buckets in order empties
-///   it first: each bucket moves its own spill out before the next bucket
-///   is handled.
-/// - The **spill** is the part of this bucket's last block past `end`. It
-///   is shorter than the head: the bucket has at most `size / B` blocks, so
-///   `blocks_end - area <= size`, that is, `blocks_end - end <= area - start`.
-/// - The **tail** `[blocks_end, end)` is empty.
-///
-/// The head and tail are filled from the spill, the overflow block (if this
-/// bucket owns it), and the bucket's buffer. These add up exactly, because
-/// they are this bucket's elements that are not yet in its range.
-///
-/// # Safety
-///
-/// The state that `permute_blocks` returns (`placed`), for the same `data`
-/// and `scratch`, with `bucket_starts` as passed to it.
-pub(super) unsafe fn cleanup<T>(
-    data: *mut T,
-    bucket_starts: &[usize],
-    placed: &Placed,
-    scratch: &mut Scratch<T>,
-) {
-    let bs = scratch.block_size;
-    let buffers = scratch.buffers_ptr();
-    let overflow = scratch.overflow_ptr();
+impl Placed<'_> {
+    /// Where bucket `b`'s area starts, and where its placed blocks
+    /// physically end (the overflow block, if any, lives elsewhere).
+    fn area_and_blocks_end(&self, b: usize) -> (usize, usize) {
+        let bs = self.block_size;
+        let area = self.bucket_starts[b].div_ceil(bs) * bs;
+        let overflow = if self.overflow_bucket == Some(b) {
+            bs
+        } else {
+            0
+        };
+        (area, self.write[b] * bs - overflow)
+    }
 
-    for bucket in 0..bucket_starts.len() - 1 {
-        let start = bucket_starts[bucket];
-        let end = bucket_starts[bucket + 1];
-        let area = start.div_ceil(bs) * bs;
-        let owns_overflow = placed.overflow_bucket == Some(bucket);
-        // Physical end of the blocks placed in this area. The overflow block,
-        // if any, was logically placed last but lives in the overflow buffer.
-        let blocks_end = placed.write[bucket] * bs - if owns_overflow { bs } else { 0 };
+    /// Where bucket `b`'s spill is (possibly empty). It never overlaps
+    /// another bucket's spill, nor bucket `b`'s holes.
+    pub(crate) fn spill(&self, b: usize) -> Range<usize> {
+        let (area, blocks_end) = self.area_and_blocks_end(b);
+        let from = self.bucket_starts[b + 1].max(area);
+        from..blocks_end.max(from)
+    }
 
+    /// Fills bucket `b`'s head and tail, moving its spill from `spill` (as
+    /// many elements as [`Placed::spill`] says), then the overflow block if
+    /// `b` owns it, then each `(buffer, count)` in `buffers`.
+    ///
+    /// # Safety
+    ///
+    /// `data` and `overflow` must be in the state the block permutation
+    /// that returned `self` left them in, and bucket `b`'s head must be
+    /// empty. `spill` and `buffers` must hold bucket `b`'s remaining
+    /// elements, outside its holes, and are moved from.
+    pub(crate) unsafe fn fill_bucket<T>(
+        &self,
+        data: *mut T,
+        b: usize,
+        spill: *const T,
+        overflow: *const T,
+        buffers: impl IntoIterator<Item = (*const T, usize)>,
+    ) {
+        let (start, end) = (self.bucket_starts[b], self.bucket_starts[b + 1]);
+        let (area, blocks_end) = self.area_and_blocks_end(b);
         let head = start..area.min(end);
         let tail = blocks_end.min(end).max(head.end)..end;
         let mut holes = Holes {
             data,
             ranges: [head, tail],
         };
+        // SAFETY: (all fills) per the contract, each source holds this
+        // bucket's elements, outside the holes, which are its empty slots.
+        unsafe {
+            holes.fill(spill, self.spill(b).len());
+            if self.overflow_bucket == Some(b) {
+                holes.fill(overflow, self.block_size);
+            }
+            for (buffer, count) in buffers {
+                holes.fill(buffer, count);
+            }
+        }
+        assert!(holes.is_full(), "bucket {b} has unfilled holes");
+    }
+}
 
-        let spill = end.max(area)..blocks_end;
-        if !spill.is_empty() {
-            // SAFETY: the spill is this bucket's elements, initialized, in
-            // the next bucket's (or buckets') range, outside the holes.
-            unsafe { holes.fill(data.add(spill.start), spill.len()) };
-        }
-        if owns_overflow {
-            // SAFETY: the overflow buffer holds one full block of this bucket.
-            unsafe { holes.fill(overflow, bs) };
-        }
-        let fill = &mut scratch.buffer_fill[bucket];
-        // SAFETY: the bucket's buffer holds `fill` initialized elements.
-        unsafe { holes.fill(buffers.add(bucket * bs), *fill) };
-        *fill = 0;
-        assert!(holes.is_full(), "bucket {bucket} has unfilled holes");
+/// Cleanup for the sequential sort: fills the buckets in order, so each
+/// bucket's head was emptied by the previous bucket, which moved its spill
+/// out. The spill can then be moved straight from where it is.
+///
+/// # Safety
+///
+/// The state that block permutation returns (`placed`), for `data` and
+/// `scratch`'s overflow block, with `scratch`'s buffers holding the rest.
+pub(super) unsafe fn cleanup<T>(data: *mut T, placed: &Placed<'_>, scratch: &mut Scratch<T>) {
+    let bs = scratch.block_size;
+    let buffers = scratch.buffers_ptr();
+    let overflow = scratch.overflow_ptr();
+    for (b, fill) in scratch.buffer_fill[..placed.write.len()]
+        .iter_mut()
+        .enumerate()
+    {
+        // Pointer arithmetic only: an empty spill may lie past the end.
+        let spill = data.wrapping_add(placed.spill(b).start);
+        let fill = mem::take(fill);
+        // SAFETY: buckets before `b` are done, so `b`'s head is empty; its
+        // spill (in later buckets' ranges) and its buffer (with `fill`
+        // elements) hold its remaining elements.
+        unsafe {
+            placed.fill_bucket(
+                data,
+                b,
+                spill,
+                overflow,
+                [(buffers.add(b * bs).cast_const(), fill)],
+            )
+        };
     }
 }
 
 /// Up to two runs of uninitialized slots in `data`, filled in order.
-pub(crate) struct Holes<T> {
-    pub(crate) data: *mut T,
-    pub(crate) ranges: [Range<usize>; 2],
+struct Holes<T> {
+    data: *mut T,
+    ranges: [Range<usize>; 2],
 }
 
 impl<T> Holes<T> {
@@ -89,8 +143,12 @@ impl<T> Holes<T> {
     /// # Safety
     ///
     /// `src[..count]` must be initialized, must not overlap the holes, and is
-    /// moved from. The holes must be uninitialized slots of `data`.
-    pub(crate) unsafe fn fill(&mut self, mut src: *const T, mut count: usize) {
+    /// moved from (`src` is not used if `count` is 0). The holes must be
+    /// uninitialized slots of `data`.
+    unsafe fn fill(&mut self, mut src: *const T, mut count: usize) {
+        if count == 0 {
+            return;
+        }
         for range in &mut self.ranges {
             let n = count.min(range.len());
             // SAFETY: per the contract, `n` initialized source elements move
@@ -104,7 +162,7 @@ impl<T> Holes<T> {
         assert_eq!(count, 0, "more elements than holes");
     }
 
-    pub(crate) fn is_full(&self) -> bool {
+    fn is_full(&self) -> bool {
         self.ranges.iter().all(Range::is_empty)
     }
 }

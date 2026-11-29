@@ -70,15 +70,10 @@ jobs:
         with:
           components: miri
       - uses: Swatinem/rust-cache@v2
-      # rayon's internals trip both of Miri's aliasing models (Stacked
-      # Borrows in crossbeam-epoch, Tree Borrows in rayon-core's scopes;
-      # reproducible without ips4o), so the parallel tests run without
-      # aliasing checks. Miri still checks data races, use-after-free,
-      # out-of-bounds and uninitialized reads. Leak checks are off because
-      # the test thread pool outlives main; the tests count drops instead.
+      # All of Miri's checks: under Miri, the parallel sort runs its tasks
+      # on `std::thread::scope` instead of rayon (`parallel/tasks.rs`),
+      # because rayon's internals trip both of Miri's aliasing models.
       - run: cargo miri test --workspace -- parallel par_sort
-        env:
-          MIRIFLAGS: -Zmiri-disable-stacked-borrows -Zmiri-ignore-leaks
 
   benchmarks:
     name: Benchmarks build (with C++)

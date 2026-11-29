@@ -4,7 +4,6 @@
 
 use std::cmp::Ordering;
 use std::mem;
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
@@ -86,18 +85,28 @@ impl Sorter for Parallel {
         F: Fn(&T, &T) -> Ordering + Sync,
         C: Config,
     {
-        pool().install(|| parallel::sort::<T, F, C>(v, compare, seed));
+        on_four_threads(|| parallel::sort::<T, F, C>(v, compare, seed));
     }
 }
 
-fn pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap()
-    })
+/// Runs `op` with 4 threads available to the parallel sort. Under Miri, the
+/// parallel sort uses scoped threads instead of rayon, always 4 of them.
+fn on_four_threads<R: Send>(op: impl FnOnce() -> R + Send) -> R {
+    #[cfg(not(miri))]
+    {
+        use std::sync::OnceLock;
+
+        static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+        let pool = POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap()
+        });
+        pool.install(op)
+    }
+    #[cfg(miri)]
+    op()
 }
 
 fn by_key(a: &Tracked, b: &Tracked) -> Ordering {
@@ -282,29 +291,9 @@ fn same_partition_as_reference<S: Sorter, C: Config>(
             let mut v = input;
             let got = partition(&mut v, &mut Rng::new(seed));
 
-            let context = format!("pattern {name}, n={n}");
-            assert_eq!(got.layout, expected.layout, "{context}");
-            let mut splitters = expected.splitters.iter();
-            let mut pos = 0;
-            for (b, want) in expected.buckets.iter().enumerate() {
-                let size = got.bucket_starts[b + 1] - got.bucket_starts[b];
-                assert_eq!(size, want.len(), "{context}: size of bucket {b}");
-                let mut have = v[pos..pos + size].to_vec();
-                have.sort_unstable();
-                let mut want = want.clone();
-                want.sort_unstable();
-                assert_eq!(have, want, "{context}: contents of bucket {b}");
-                pos += size;
-                if got.layout.splitter_after(b).is_some() {
-                    assert_eq!(
-                        Some(&v[pos]),
-                        splitters.next(),
-                        "{context}: splitter after bucket {b}"
-                    );
-                    pos += 1;
-                }
+            if let Err(e) = expected.check(&v, &got) {
+                panic!("pattern {name}, n={n}: {e}");
             }
-            assert_eq!(pos, n, "{context}");
         }
     }
 }
@@ -320,7 +309,7 @@ fn inplace_partition_matches_reference<C: Config>() {
 fn parallel_partition_matches_reference<C: Config>() {
     for stripes in 2..=5 {
         same_partition_as_reference::<Parallel, C>(|v, rng| {
-            pool().install(|| {
+            on_four_threads(|| {
                 let scratch = parallel::ScratchPool::new(block_size::<u64, C>());
                 parallel::partition::<_, _, C>(v, &u64::cmp, rng, stripes, &scratch)
             })
