@@ -2,7 +2,7 @@
 //!
 //! **Status:** work in progress. Sequential (`sort_unstable*`) and parallel
 //! (`par_sort_unstable*`, with the default `parallel` feature) sorts work;
-//! tuning continues. [`reference`] is a safe, out-of-place version
+//! tuning continues. [`reference`](mod@reference) is a safe, out-of-place version
 //! of the same algorithm, used for testing.
 //!
 //! Based on Axtmann, Witt, Ferizovic and Sanders, *In-Place Parallel Super
@@ -12,8 +12,11 @@
 //!
 //! Like [`slice::sort_unstable`], the sorts here are unstable. Working memory
 //! is about 1 MiB of buffers (511 blocks of 2 KiB, or of one element if
-//! elements are larger), plus two bytes per block of input. Sampling is
-//! randomized, so the order of equal elements may differ between calls.
+//! elements are larger), plus two bytes per block of input. The parallel
+//! sort needs one such set of buffers per stripe of each partitioning step
+//! in progress (pooled and reused), so its memory grows with the number of
+//! threads. Sampling is randomized, so the order of equal elements may
+//! differ between calls.
 //!
 //! If the comparator panics, the panic propagates after the slice has been
 //! restored to *some* permutation of its original contents. If the

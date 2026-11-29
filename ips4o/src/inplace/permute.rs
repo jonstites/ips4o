@@ -1,5 +1,5 @@
-//! Phase 3: block permutation, shared by the sequential sort (one task) and
-//! the parallel sort (one task per stripe).
+//! Phase 3 (phase 4 of the parallel sort): block permutation, shared by the
+//! sequential sort (one task) and the parallel sort (one task per stripe).
 //!
 //! Every full block moves into its bucket's *area*: the blocks from
 //! `ceil(start / B)` to `ceil(end / B)`, where `[start, end)` is the

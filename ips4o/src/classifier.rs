@@ -119,6 +119,10 @@ impl<T> Classifier<T> {
         Classifier { tree, layout }
     }
 
+    pub(crate) fn layout(&self) -> BucketLayout {
+        self.layout
+    }
+
     /// The splitter with 1-based sorted `rank`.
     pub(crate) fn splitter(&self, rank: usize) -> &T {
         &self.tree[node_of_rank(rank, self.layout.log_buckets) - 1]
@@ -158,7 +162,8 @@ impl<T> Classifier<T> {
                 // `is_less` returned, and `k < L`, so
                 // `b - 1 < 2^L - 1 = tree.len()`.
                 debug_assert!(*b - 1 < self.tree.len());
-                // SAFETY: as above, `b - 1` is in bounds.
+                // SAFETY: as above, `b - 1` is in bounds. (Checked indexing
+                // made u64 sorts ~20% slower, clamping the index ~15%.)
                 let splitter = unsafe { self.tree.get_unchecked(*b - 1) };
                 // Go right iff splitter < x, so leaves hold
                 // `s_j < x <= s_{j+1}`.
@@ -231,7 +236,6 @@ where
     let sample_len = step * m;
 
     select_sample(v, sample_len, rng);
-    // TODO: once the in-place sort exists, sort large samples with it.
     base_case_sort(&mut v[..sample_len], compare);
 
     // Compact splitters `s_r = sample[r * step - 1]` to the front, keeping

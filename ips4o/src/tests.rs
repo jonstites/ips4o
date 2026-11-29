@@ -400,6 +400,44 @@ fn parallel_presorted_linear() {
     presorted_input_is_linear::<Parallel>();
 }
 
+/// The parallel presorted check, with tasks spanning several pieces (tiny
+/// stripes, so all 4 threads get a task): presorted input comes out sorted,
+/// and a single out-of-order pair is found wherever it falls.
+#[test]
+#[cfg_attr(miri, ignore = "safe code: nothing for Miri to check")]
+fn parallel_presorted_check() {
+    on_four_threads(|| {
+        for n in [5000u64, 5001] {
+            let sorted: Vec<u64> = (0..n).map(|x| x / 3).collect();
+            let reversed: Vec<u64> = sorted.iter().rev().copied().collect();
+            for (input, descending) in [(&sorted, false), (&reversed, true)] {
+                let mut v = input.clone();
+                assert!(parallel::sort_if_presorted::<_, _, TwoBuckets>(
+                    &mut v,
+                    &u64::cmp
+                ));
+                assert_eq!(v, sorted, "n={n} descending={descending}");
+                for p in 0..n as usize - 1 {
+                    // Put pair `(p, p + 1)` out of order, keeping the
+                    // direction that the first and last elements decide.
+                    let mut v = input.clone();
+                    if descending {
+                        v[p + 1] = v[p] + 1;
+                    } else {
+                        v[p] = v[p + 1] + 1;
+                    }
+                    let unsorted = v.clone();
+                    assert!(
+                        !parallel::sort_if_presorted::<_, _, TwoBuckets>(&mut v, &u64::cmp),
+                        "n={n} descending={descending} p={p}"
+                    );
+                    assert_eq!(v, unsorted);
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn public_api() {
     let mut v: Vec<i32> = (0..10_000).map(|i| (i * 7919) % 1000 - 500).collect();
