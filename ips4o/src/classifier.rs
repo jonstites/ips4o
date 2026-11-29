@@ -22,9 +22,10 @@
 //! and puts splitter `r` right after the bucket given by
 //! [`BucketLayout::splitter_after`].
 //!
-//! Duplicate splitters are allowed and simply produce empty buckets. This
-//! avoids the C++ trick of padding the tree with copies of the largest
-//! splitter.
+//! Duplicate splitters are allowed and simply produce empty buckets. When
+//! many splitters are duplicates, [`select_splitters`] shrinks the tree to the
+//! smallest depth that fits every distinct splitter, padding to `2^L - 1` with
+//! duplicate splitters already in the sample (no copying of `T`).
 
 use std::cmp::Ordering;
 
@@ -249,9 +250,42 @@ where
     }
 
     let mut is_less = is_less(compare);
-    let duplicates = v[..m].windows(2).filter(|w| !is_less(&w[0], &w[1])).count();
+    let mut is_distinct = vec![false; m];
+    is_distinct[0] = true;
+    let mut distinct = 1;
+    for i in 1..m {
+        if is_less(&v[i - 1], &v[i]) {
+            is_distinct[i] = true;
+            distinct += 1;
+        }
+    }
+    let duplicates = m - distinct;
     let threshold = C::EQUAL_BUCKETS_THRESHOLD.min(m / 2).max(1);
-    BucketLayout::new(log_buckets, duplicates >= threshold)
+    let equal_buckets = duplicates >= threshold;
+
+    // When few splitters are distinct, shrink the tree to the smallest depth
+    // that fits them all, padding to 2^L' - 1 with duplicate splitters we
+    // already have (no copying of `T`). The unused duplicates stay in `v[m'..]`
+    // as ordinary elements.
+    let new_m = (distinct + 1).next_power_of_two() - 1;
+    let new_log = (new_m + 1).ilog2();
+    if new_log < log_buckets {
+        let mut pad = new_m - distinct;
+        let mut write = 0;
+        for (read, &keep) in is_distinct.iter().enumerate() {
+            if keep {
+                v.swap(write, read);
+                write += 1;
+            } else if pad > 0 {
+                pad -= 1;
+                v.swap(write, read);
+                write += 1;
+            }
+        }
+        debug_assert_eq!(write, new_m);
+    }
+
+    BucketLayout::new(new_log, equal_buckets)
 }
 
 /// Moves `count` uniformly random elements of `v` to `v[..count]`
@@ -382,5 +416,77 @@ mod tests {
         select_sample(&mut v, 30, &mut rng);
         v.sort();
         assert_eq!(v, (0..100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn select_splitters_shrinks_tree_on_duplicates() {
+        // Under Miri, use a tiny config so the test stays fast.
+        if cfg!(miri) {
+            let mut rng = Rng::new(42);
+            let mut v: Vec<u64> = (0..64).map(|i| i % 2).collect();
+            let mut expected = v.clone();
+            expected.sort();
+            let layout = select_splitters::<_, _, config::small::EightBuckets>(
+                &mut v,
+                &mut u64::cmp,
+                &mut rng,
+            );
+            assert!(layout.has_equal_buckets());
+            assert_eq!(layout.num_splitters(), 3);
+            assert!(v[..3].is_sorted());
+            v.sort();
+            assert_eq!(v, expected);
+            return;
+        }
+
+        let n = 65_536usize;
+        for (distinct, expected_m) in [(1u64, 1usize), (15, 15), (16, 31)] {
+            let mut rng = Rng::new(100 + distinct);
+            let mut v: Vec<u64> = (0..n as u64).map(|i| i % distinct).collect();
+            let mut expected = v.clone();
+            expected.sort();
+
+            let layout =
+                select_splitters::<_, _, config::DefaultConfig>(&mut v, &mut u64::cmp, &mut rng);
+            assert!(layout.has_equal_buckets());
+            assert_eq!(
+                layout.num_splitters(),
+                expected_m,
+                "distinct={distinct} should shrink to m={expected_m}"
+            );
+            let splitters = &v[..expected_m];
+            assert!(splitters.is_sorted());
+            let mut unique = splitters.to_vec();
+            unique.dedup();
+            assert_eq!(unique, (0..distinct).collect::<Vec<_>>());
+
+            v.sort();
+            assert_eq!(v, expected);
+        }
+    }
+
+    #[test]
+    fn select_splitters_survives_garbage_comparator() {
+        let mut rng = Rng::new(17);
+        let mut cmp_rng = Rng::new(99);
+        for _ in 0..16 {
+            let mut v: Vec<u32> = (0..64).collect();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                select_splitters::<_, _, config::small::EightBuckets>(
+                    &mut v,
+                    &mut |_, _| match cmp_rng.below(3) {
+                        0 => Ordering::Less,
+                        1 => Ordering::Equal,
+                        _ => Ordering::Greater,
+                    },
+                    &mut rng,
+                )
+            }));
+            if let Ok(layout) = res {
+                assert!((1..=7).contains(&layout.num_splitters()));
+            }
+            v.sort();
+            assert_eq!(v, (0..64).collect::<Vec<_>>());
+        }
     }
 }
