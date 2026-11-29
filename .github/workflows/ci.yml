@@ -24,10 +24,13 @@ jobs:
         with:
           key: ${{ matrix.profile }}
       - run: cargo test --workspace ${{ matrix.profile == 'release' && '--release' || '' }}
+      - run: cargo test -p ips4o --no-default-features ${{ matrix.profile == 'release' && '--release' || '' }}
 
   lint:
-    name: Clippy and rustfmt
+    name: Clippy, rustfmt, and rustdoc
     runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -36,6 +39,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets
+      - run: cargo clippy -p ips4o --no-default-features --all-targets
+      - run: cargo clippy -p ips4o --features fuzzing --all-targets
+      - run: cargo doc --workspace --no-deps
+      - run: cargo doc -p ips4o --no-default-features --no-deps
 
   msrv:
     name: MSRV (1.85)
