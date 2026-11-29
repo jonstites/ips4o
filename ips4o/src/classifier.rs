@@ -90,6 +90,9 @@ impl BucketLayout {
 /// lives at `tree[b - 1]`.
 pub(crate) struct Classifier<T> {
     tree: Vec<T>,
+    /// When `layout.equal_buckets` is true, maps `leaf` (`0..m`) to the index
+    /// in `tree` of splitter `s_{leaf + 1}`. Empty otherwise.
+    rank_to_idx: Vec<u16>,
     layout: BucketLayout,
 }
 
@@ -117,7 +120,19 @@ impl<T> Classifier<T> {
                     .expect("tree order is a permutation")
             })
             .collect();
-        Classifier { tree, layout }
+        let rank_to_idx = if equal_buckets {
+            assert!(m <= u16::MAX as usize, "too many splitters for u16 index");
+            (1..=m)
+                .map(|rank| (node_of_rank(rank, layout.log_buckets) - 1) as u16)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Classifier {
+            tree,
+            rank_to_idx,
+            layout,
+        }
     }
 
     pub(crate) fn layout(&self) -> BucketLayout {
@@ -172,12 +187,12 @@ impl<T> Classifier<T> {
             let leaf = b - (1 << log_buckets);
             *bucket = if self.layout.equal_buckets {
                 // We know x <= s_{leaf+1}; it is equal iff !(x < s_{leaf+1}).
-                let rank = leaf + 1;
-                let equal = if rank <= self.tree.len() {
-                    let idx = node_of_rank(rank, log_buckets) - 1;
-                    debug_assert!(idx < self.tree.len());
-                    // SAFETY: `1 <= rank <= 2^L - 1 = tree.len()`, and
-                    // `node_of_rank` is a bijection on `1..=2^L - 1`.
+                let equal = if leaf < self.tree.len() {
+                    debug_assert!(leaf < self.rank_to_idx.len());
+                    // SAFETY: `leaf < tree.len() == rank_to_idx.len()`, and
+                    // `rank_to_idx` is a permutation of `0..tree.len()`.
+                    let idx = unsafe { *self.rank_to_idx.get_unchecked(leaf) } as usize;
+                    // SAFETY: `idx < tree.len()` as above.
                     !is_less(x, unsafe { self.tree.get_unchecked(idx) })
                 } else {
                     false
