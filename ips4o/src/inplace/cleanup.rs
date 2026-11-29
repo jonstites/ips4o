@@ -109,10 +109,13 @@ pub(super) unsafe fn cleanup<T>(data: *mut T, placed: &Placed<'_>, scratch: &mut
     let bs = scratch.block_size;
     let buffers = scratch.buffers_ptr();
     let overflow = scratch.overflow_ptr();
-    for b in 0..placed.write.len() {
+    for (b, fill) in scratch.buffer_fill[..placed.write.len()]
+        .iter_mut()
+        .enumerate()
+    {
         // Pointer arithmetic only: an empty spill may lie past the end.
         let spill = data.wrapping_add(placed.spill(b).start);
-        let fill = mem::take(&mut scratch.buffer_fill[b]);
+        let fill = mem::take(fill);
         // SAFETY: buckets before `b` are done, so `b`'s head is empty; its
         // spill (in later buckets' ranges) and its buffer (with `fill`
         // elements) hold its remaining elements.
