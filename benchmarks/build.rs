@@ -46,7 +46,8 @@ fn build_cpp() {
         .warnings(false);
     if native {
         if target_arch == "aarch64" {
-            // Apple Clang rejects `-march=native` on ARM64; GCC accepts `-mcpu=native`.
+            // Both Apple Clang and GCC accept `-mcpu=native` on ARM64
+            // (Apple Clang rejects `-march=native`).
             build.flag("-mcpu=native");
         } else {
             build.flag("-march=native");
@@ -74,6 +75,8 @@ fn build_cpp() {
     println!("cargo:rustc-link-lib=tbb");
     println!("cargo:rustc-link-lib=pthread");
     if target_os == "linux" {
+        // GCC/libstdc++ needs libatomic for wide (128-bit) atomics in C++ IPS4o;
+        // macOS/Apple Clang has no separate libatomic.
         println!("cargo:rustc-link-lib=atomic");
     }
 

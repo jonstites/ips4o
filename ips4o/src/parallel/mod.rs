@@ -134,9 +134,9 @@ where
     sorter.sort(v, seed, depth_limit(v.len()));
 }
 
-/// Pairs checked sequentially before [`sort_if_presorted`] spawns tasks.
-/// Unsorted input almost always fails within a few comparisons, so it
-/// never pays for spawning.
+/// Elements in the sequential prefix checked before [`sort_if_presorted`]
+/// spawns tasks (checks `PRESORTED_PREFIX - 1` pairs). Unsorted input almost
+/// always fails within a few comparisons, so it never pays for spawning.
 const PRESORTED_PREFIX: usize = 64;
 
 /// Pairs each task checks between looks at the shared stop flag.
@@ -250,11 +250,11 @@ where
     /// if it is big enough, else sequentially. Skips the entry checks
     /// (zero-sized types, presorted input).
     ///
-    /// A bucket gets about one stripe (thread) per `share` it holds, as in
-    /// C++ IPS⁴o, so a bucket smaller than about 1.5 shares is sorted
-    /// sequentially. By then all threads are busy with buckets anyway; a
-    /// parallel step per bucket would only add phase barriers (2²² u64 with
-    /// many duplicates sorted 2x slower when every bucket over
+    /// A bucket gets about one stripe (thread) per `share` it holds (rounded
+    /// to nearest), as in C++ IPS⁴o, so a bucket smaller than about 1.5 shares
+    /// is sorted sequentially. By then all threads are busy with buckets
+    /// anyway; a parallel step per bucket would only add phase barriers
+    /// (2²² u64 with many duplicates sorted 2x slower when every bucket over
     /// `2 * PAR_MIN_STRIPE` got one).
     fn sort(&self, v: &mut [T], seed: u64, depth_limit: u32) {
         let share = self.share;
@@ -282,8 +282,8 @@ where
             buckets.push((bucket, rng.next_u64()));
         }
 
-        // Largest buckets first (LPT) so big buckets start early instead of
-        // straggling at the tail.
+        // Largest buckets first (longest-processing-time-first) so big buckets
+        // start early instead of straggling at the tail.
         buckets.sort_unstable_by_key(|(bucket, _)| Reverse(bucket.len()));
 
         tasks::for_each(buckets, |(bucket, seed)| {
@@ -362,7 +362,11 @@ where
     let filled = unsafe { compact_areas(data.get(), &buckets, &mut ids, full) };
 
     // Phase 4: block permutation, one task per stripe, each with its
-    // stripe's swap blocks. The first stripe's overflow block serves them all.
+    // stripe's swap blocks. The first stripe's overflow block serves them all;
+    // `overflow` points to its own `Vec` heap allocation, disjoint from `swap`
+    // and `buffers`, so the `scratches.iter_mut()` borrows below don't
+    // invalidate it, and cleanup moves any overflow block out before `scratches`
+    // return to the pool.
     let overflow = SendPtr(scratches[0].overflow_ptr());
     // SAFETY: areas hold their full blocks at the front (`filled`), ids
     // describe them, and the rest of each area is empty. Each bucket's
@@ -399,8 +403,9 @@ where
 }
 
 /// Phase 2: local classification of each stripe of `data[..len]` (all
-/// `stripe_len` long but the last), in parallel, one task and scratch per
-/// stripe. Returns `written` for each stripe (see `local::classify`).
+/// `stripe_len` long except possibly the last), in parallel, one task and
+/// scratch per stripe. Returns `written` for each stripe (see
+/// `local::classify`).
 ///
 /// If the comparator panics, every stripe is restored to a permutation of
 /// its contents before the panic resumes: a stripe whose own task panicked
@@ -410,8 +415,8 @@ where
 /// # Safety
 ///
 /// `data[..len]` must be initialized and not accessed by anything else
-/// during the call. `scratches` must have one scratch per stripe, with empty
-/// buffers.
+/// during the call. `scratches` must have one scratch per stripe
+/// (`len.div_ceil(stripe_len)`), with empty buffers.
 unsafe fn classify_stripes<T, F>(
     data: SendPtr<T>,
     len: usize,

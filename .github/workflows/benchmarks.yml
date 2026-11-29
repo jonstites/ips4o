@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       types:
-        description: Comma-separated element types to benchmark
+        description: Comma-separated element types for sequential benchmarks
         type: string
         default: u64,pair,record100,string
       include_native:
@@ -16,7 +16,7 @@ on:
         type: boolean
         default: true
       max_bytes:
-        description: Maximum input + work-buffer bytes per run
+        description: Maximum input + work-buffer bytes per run (default 1 GiB)
         type: string
         default: "1073741824"
 
@@ -128,6 +128,7 @@ jobs:
           BENCH_TYPES: ${{ inputs.types }}
           BENCH_MAX_BYTES: ${{ inputs.max_bytes }}
           RUSTFLAGS: -C target-cpu=native
+          # Keep the generic binary in ./target intact for the parallel step below.
           CARGO_TARGET_DIR: target-native
         run: |
           cargo build --release -p benchmarks --features cpp
@@ -147,6 +148,7 @@ jobs:
         env:
           BENCH_MAX_BYTES: ${{ inputs.max_bytes }}
         run: |
+          # Fixed to u64,string and capped at 2^26 to fit small CI runners in time and RAM.
           ./target/release/benchmarks \
             --preset parallel \
             --types u64,string \

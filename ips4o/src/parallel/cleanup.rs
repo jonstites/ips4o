@@ -18,6 +18,9 @@ use super::{SendPtr, tasks};
 use crate::partition::permute::Placed;
 use crate::partition::{Buffers, uninit_vec};
 
+/// Moves every bucket's remaining elements (spills, overflow block, and all
+/// stripes' bucket buffers) into its holes and marks `buffers` empty.
+///
 /// # Safety
 ///
 /// The state block permutation returns (`placed`), for `data` and

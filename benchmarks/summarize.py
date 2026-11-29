@@ -3,6 +3,10 @@
 
 Reads one or more CSV files written by the `benchmarks` runner and prints a
 concise Markdown summary suitable for `$GITHUB_STEP_SUMMARY` or terminal view.
+Focuses on the primary sorters (`ips4o`, `std_unstable`, `cpp_ips4o` and their
+`_par` counterparts); other sorters in full-sweep CSVs are ignored. Per-size
+rows show selected key sizes (geomean across distributions), while the bold
+`geomean` row aggregates over all sizes present in the CSV.
 
     python3 benchmarks/summarize.py results/*.csv
 """

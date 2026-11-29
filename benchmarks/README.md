@@ -42,7 +42,8 @@ faster in a generic one. So we benchmark two builds:
 - **generic** (primary): default flags, what users of the crate get. Run the
   full sweep.
 - **native**: `-C target-cpu=native`, with the C++ built with `-march=native`
-  to match. Run a smaller sweep as a regression check.
+  (`-mcpu=native` on aarch64) to match. Run a smaller sweep as a regression
+  check.
 
 `run.sh` builds both into separate target directories and runs them pinned to
 one core (`BENCH_CPU`, default 2). Every CSV row records its build.
@@ -66,7 +67,8 @@ uv run benchmarks/plot.py benchmarks/results/quick-*.csv
 ```
 
 For a single build without the script, the build script compiles the C++ with
-`-march=native` exactly when Rust gets `-C target-cpu=native`:
+`-march=native` (`-mcpu=native` on aarch64) exactly when Rust gets
+`-C target-cpu=native`:
 
 ```sh
 cargo run -p benchmarks --release --features cpp -- --types u64 --out benchmarks/results/u64.csv

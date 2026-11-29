@@ -33,7 +33,7 @@ impl<'a, T> SplitterGuard<'a, T> {
     ///
     /// Returns the guard, and the rest of the slice `v[m..]` as a pointer and
     /// length: the data the step partitions. The pointer is valid for reads
-    /// and writes while the guard lives.
+    /// and writes while the guard (or the [`Splitters`] it commits to) lives.
     ///
     /// Requires `v.len() > base_case_size::<T, C>()`.
     pub(crate) fn select<F, C>(

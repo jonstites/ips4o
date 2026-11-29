@@ -1,6 +1,5 @@
 //! Phase 3: bookkeeping. Where each bucket goes ([`Buckets`]), and each
-//! bucket's area with its full blocks moved to the front
-//! ([`compact_areas`]).
+//! bucket's area with its full blocks moved to the front (`compact_areas`).
 
 use std::ops::Range;
 #[cfg(feature = "parallel")]
@@ -13,8 +12,8 @@ use std::ptr;
 /// begin inside that range, from `ceil(start / B)` to `ceil(end / B)` (`B`
 /// the block size). An area holds at least `floor(size / B)` blocks, which
 /// is at least the bucket's block count (see `local::classify`), so block
-/// permutation never runs out of room. The last area can end one block past
-/// the data, when its length is not a multiple of `B`.
+/// permutation never runs out of room. The last area's final block can extend
+/// past the end of `data`, when `data`'s length is not a multiple of `B`.
 pub(crate) struct Buckets {
     /// `num_buckets + 1` prefix sums of the bucket sizes.
     starts: Vec<usize>,
