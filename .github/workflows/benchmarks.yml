@@ -1,0 +1,165 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      types:
+        description: Comma-separated element types to benchmark
+        type: string
+        default: u64,pair,record100,string
+      include_native:
+        description: Also build and run with -C target-cpu=native
+        type: boolean
+        default: true
+      include_parallel:
+        description: Also run parallel benchmarks (generic build)
+        type: boolean
+        default: true
+      max_bytes:
+        description: Maximum input + work-buffer bytes per run
+        type: string
+        default: "1073741824"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  benchmark:
+    name: Benchmarks (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+          - name: macos-arm64
+            os: macos-15
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: benchmarks-${{ matrix.name }}
+
+      - name: Install TBB (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libtbb-dev
+
+      - name: Install TBB (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install tbb
+          echo "TBB_PREFIX=$(brew --prefix tbb)" >> "$GITHUB_ENV"
+
+      - name: Record hardware info
+        shell: bash
+        env:
+          RUNNER_LABEL: ${{ matrix.name }}
+        run: |
+          mkdir -p results
+          {
+            echo "runner: $RUNNER_LABEL"
+            echo "uname: $(uname -a)"
+            echo ""
+            echo "=== rustc ==="
+            rustc -Vv
+            echo ""
+            echo "=== c++ ==="
+            c++ --version
+            echo ""
+            if [[ "$(uname -s)" == "Linux" ]]; then
+              echo "=== lscpu ==="
+              lscpu
+              echo ""
+              echo "=== memory ==="
+              free -h
+            else
+              echo "=== macOS ==="
+              sw_vers
+              echo ""
+              echo "=== cpu & memory ==="
+              sysctl -n machdep.cpu.brand_string 2>/dev/null || true
+              sysctl -a 2>/dev/null | grep -E '^(hw\.(model|ncpu|physicalcpu|logicalcpu|memsize|cachelinesize|l[123]|perflevel))' || true
+            fi
+          } > results/hw.txt
+          {
+            echo "# Benchmarks: \`$RUNNER_LABEL\`"
+            echo ""
+            echo "<details>"
+            echo "<summary>Hardware & toolchain</summary>"
+            echo ""
+            echo '```text'
+            cat results/hw.txt
+            echo '```'
+            echo ""
+            echo "</details>"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build & run sequential (generic)
+        shell: bash
+        env:
+          BENCH_TYPES: ${{ inputs.types }}
+          BENCH_MAX_BYTES: ${{ inputs.max_bytes }}
+        run: |
+          cargo build --release -p benchmarks --features cpp
+          PIN=()
+          if command -v taskset >/dev/null 2>&1; then
+            PIN=(taskset -c 0)
+          fi
+          "${PIN[@]}" ./target/release/benchmarks \
+            --preset quick \
+            --types "$BENCH_TYPES" \
+            --max-bytes "$BENCH_MAX_BYTES" \
+            --out results/seq-generic.csv
+
+      - name: Build & run sequential (native)
+        if: ${{ inputs.include_native }}
+        shell: bash
+        env:
+          BENCH_TYPES: ${{ inputs.types }}
+          BENCH_MAX_BYTES: ${{ inputs.max_bytes }}
+          RUSTFLAGS: -C target-cpu=native
+          CARGO_TARGET_DIR: target-native
+        run: |
+          cargo build --release -p benchmarks --features cpp
+          PIN=()
+          if command -v taskset >/dev/null 2>&1; then
+            PIN=(taskset -c 0)
+          fi
+          "${PIN[@]}" ./target-native/release/benchmarks \
+            --preset quick \
+            --types "$BENCH_TYPES" \
+            --max-bytes "$BENCH_MAX_BYTES" \
+            --out results/seq-native.csv
+
+      - name: Run parallel (generic)
+        if: ${{ inputs.include_parallel }}
+        shell: bash
+        env:
+          BENCH_MAX_BYTES: ${{ inputs.max_bytes }}
+        run: |
+          ./target/release/benchmarks \
+            --preset parallel \
+            --types u64,string \
+            --max-log 26 \
+            --max-bytes "$BENCH_MAX_BYTES" \
+            --out results/par-generic.csv
+
+      - name: Summarize results
+        shell: bash
+        run: python3 benchmarks/summarize.py results/*.csv >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmarks-${{ matrix.name }}
+          path: results/

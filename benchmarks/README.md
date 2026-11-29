@@ -76,7 +76,11 @@ cargo run -p benchmarks --release --features cpp -- --types u64 --out benchmarks
 `--min-log`/`--max-log`/`--log-step` (sizes as powers of two),
 `--max-bytes` (skips sizes that don't fit), `--min-time` (per measurement).
 
-Results go to `benchmarks/results/`, which is git-ignored.
+Results go to `benchmarks/results/`, which is git-ignored. `python3 benchmarks/summarize.py benchmarks/results/*.csv` prints a compact Markdown summary table.
+
+### Cross-hardware CI runs
+
+The manual workflow [`.github/workflows/benchmarks.yml`](../.github/workflows/benchmarks.yml) (`workflow_dispatch` only) runs the quick sequential sweep (generic and optional native builds) plus an optional parallel sweep across `ubuntu-latest` (x86_64), `ubuntu-24.04-arm` (ARM64), and `macos-15` (Apple Silicon), posts Markdown tables from `summarize.py` to the job summary, and uploads the raw CSVs and hardware info as artifacts.
 
 ## Getting trustworthy numbers
 
