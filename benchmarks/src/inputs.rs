@@ -143,6 +143,8 @@ pub static THREADS: AtomicUsize = AtomicUsize::new(1);
 /// An element type the runner can benchmark.
 pub trait Element: Clone + 'static {
     const NAME: &'static str;
+    /// Approximate heap bytes owned per element (for `--max-bytes` budgeting).
+    const HEAP_BYTES: usize = 0;
     /// Builds an element whose order follows `key`.
     fn from_key(key: u64, rng: &mut Rng) -> Self;
     fn compare(a: &Self, b: &Self) -> Ordering;
@@ -346,6 +348,7 @@ impl Element for Record100 {
 /// Fixed-width hex, so string order matches key order. Rust sorters only.
 impl Element for String {
     const NAME: &'static str = "string";
+    const HEAP_BYTES: usize = 16;
     fn from_key(key: u64, _: &mut Rng) -> Self {
         let mut s = String::with_capacity(16);
         write!(s, "{key:016x}").unwrap();
@@ -356,5 +359,187 @@ impl Element for String {
     }
     fn sorters() -> Vec<Sorter<Self>> {
         rust_sorters!(String, String::cmp)
+    }
+}
+
+/// Key/value label inside a nested protobuf-like message.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtoTag {
+    pub key: String,
+    pub value: String,
+}
+
+/// Nested routing/identity sub-message held behind an `Option<Box<_>>`.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtoEnvelope {
+    pub tenant_id: u64,
+    pub region: String,
+    pub tags: Vec<ProtoTag>,
+}
+
+/// Inline fixed-size request metrics sub-message (128 bytes).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProtoMetrics {
+    pub latency_ns: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub status_code: u32,
+    pub retries: u32,
+    pub histogram: [u64; 12],
+}
+
+/// Deeply nested protobuf-like record (~344 bytes inline) whose ordering
+/// chases `Option<Box<ProtoEnvelope>>` -> `Vec<ProtoTag>` -> `String`.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct ProtoRecord {
+    pub id: u64,
+    pub timestamp_ns: u64,
+    pub trace_id: [u8; 16],
+    pub span_id: [u8; 8],
+    pub payload_hash: [u8; 32],
+    pub flags: u64,
+    pub metrics: ProtoMetrics,
+    pub inline_payload: [u8; 128],
+    pub envelope: Option<Box<ProtoEnvelope>>,
+}
+
+const _: () = {
+    let size = size_of::<ProtoRecord>();
+    assert!(size >= 256 && size <= 512);
+};
+
+impl Ord for ProtoRecord {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (&self.envelope, &other.envelope) {
+            (Some(a), Some(b)) => a
+                .tags
+                .first()
+                .map(|t| t.value.as_str())
+                .cmp(&b.tags.first().map(|t| t.value.as_str())),
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for ProtoRecord {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for ProtoRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ProtoRecord {}
+
+/// Deeply nested protobuf-like struct. Rust sorters only.
+impl Element for ProtoRecord {
+    const NAME: &'static str = "proto";
+    // Box<ProtoEnvelope> (~64 B) + Vec<ProtoTag> (~64 B) + 3 small Strings (~96 B),
+    // rounded up for allocator overhead.
+    const HEAP_BYTES: usize = 256;
+
+    fn from_key(key: u64, rng: &mut Rng) -> Self {
+        let noise = rng.next_u64();
+        let mut value = String::with_capacity(16);
+        write!(value, "{key:016x}").unwrap();
+        ProtoRecord {
+            id: key,
+            timestamp_ns: noise,
+            trace_id: [0; 16],
+            span_id: noise.to_le_bytes(),
+            payload_hash: [0; 32],
+            flags: noise >> 32,
+            metrics: ProtoMetrics {
+                latency_ns: noise & 0xffff,
+                bytes_in: 1024,
+                bytes_out: 256,
+                status_code: 200,
+                retries: 0,
+                histogram: [0; 12],
+            },
+            inline_payload: [0; 128],
+            envelope: Some(Box::new(ProtoEnvelope {
+                tenant_id: noise & 0xfff,
+                region: String::from("us-east1"),
+                tags: vec![ProtoTag {
+                    key: String::from("sort_key"),
+                    value,
+                }],
+            })),
+        }
+    }
+
+    fn compare(a: &Self, b: &Self) -> Ordering {
+        a.cmp(b)
+    }
+
+    fn sorters() -> Vec<Sorter<Self>> {
+        rust_sorters!(ProtoRecord, ProtoRecord::cmp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proto_record_size_in_range() {
+        assert!((256..=512).contains(&size_of::<ProtoRecord>()));
+    }
+
+    #[test]
+    fn proto_record_order_follows_key() {
+        let mut rng = Rng::new(7);
+        let keys = [0u64, 1, 42, 42, 0x00ff_ffff, u64::MAX - 1, u64::MAX];
+        let records: Vec<ProtoRecord> = keys
+            .iter()
+            .map(|&k| ProtoRecord::from_key(k, &mut rng))
+            .collect();
+
+        for i in 0..keys.len() {
+            for j in 0..keys.len() {
+                assert_eq!(
+                    ProtoRecord::compare(&records[i], &records[j]),
+                    keys[i].cmp(&keys[j])
+                );
+                assert_eq!(records[i] == records[j], keys[i] == keys[j]);
+            }
+        }
+    }
+
+    #[test]
+    fn proto_record_sorters_sort_all_distributions() {
+        for dist in [
+            Distribution::Uniform,
+            Distribution::RootDup,
+            Distribution::AllEqual,
+        ] {
+            let mut rng = Rng::new(123);
+            let input: Vec<ProtoRecord> = dist
+                .keys(256, &mut rng)
+                .into_iter()
+                .map(|k| ProtoRecord::from_key(k, &mut rng))
+                .collect();
+            for sorter in ProtoRecord::sorters() {
+                let mut work = input.clone();
+                (sorter.sort)(&mut work);
+                assert!(
+                    work.is_sorted_by(|a, b| ProtoRecord::compare(a, b).is_le()),
+                    "{} failed on {}",
+                    sorter.name,
+                    dist.name()
+                );
+            }
+        }
     }
 }

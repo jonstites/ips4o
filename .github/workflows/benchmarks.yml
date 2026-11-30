@@ -6,7 +6,7 @@ on:
       types:
         description: Comma-separated element types for sequential benchmarks
         type: string
-        default: u64,pair,record100,string
+        default: u64,pair,record100,string,proto
       include_native:
         description: Also build and run with -C target-cpu=native
         type: boolean

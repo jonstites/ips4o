@@ -19,8 +19,9 @@ and writes CSV, plus a script that plots it.
 Parallel sorters use `--threads` threads (default: all); the CSV records it,
 and `plot.py` puts parallel results in their own figures.
 
-The C++ sorters cover `u64`, `f64`, `pair` and `record100`. Strings are
-Rust-only.
+The C++ sorters cover `u64`, `f64`, `pair` and `record100`. `string` and
+`proto` (a deeply nested ~344-byte protobuf-like struct with pointer-chasing
+comparison) are Rust-only.
 
 ## Running
 
@@ -56,7 +57,7 @@ hours for all types, and each type can be run separately.
 
 ```sh
 # routine: generic, all types
-BENCH_BUILDS=generic benchmarks/run.sh quick --preset quick --types u64,pair,record100,string
+BENCH_BUILDS=generic benchmarks/run.sh quick --preset quick --types u64,pair,record100,string,proto
 # routine: native regression check
 BENCH_BUILDS=native benchmarks/run.sh quick --preset quick --types u64,string
 # parallel: don't pin to one core

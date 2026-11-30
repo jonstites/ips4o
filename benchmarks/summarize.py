@@ -18,7 +18,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-TYPE_ORDER = ["u64", "f64", "pair", "record100", "string"]
+TYPE_ORDER = ["u64", "f64", "pair", "record100", "string", "proto"]
 DIST_ORDER = [
     "uniform",
     "exponential",
