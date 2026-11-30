@@ -27,7 +27,7 @@ jobs:
       - run: cargo test -p ips4o --no-default-features ${{ matrix.profile == 'release' && '--release' || '' }}
 
   lint:
-    name: Clippy, rustfmt, and rustdoc
+    name: Clippy and rustfmt
     runs-on: ubuntu-latest
     env:
       RUSTDOCFLAGS: -D warnings
